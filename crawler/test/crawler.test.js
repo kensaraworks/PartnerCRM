@@ -7,6 +7,7 @@ import { extractCalendar } from '../src/ics.js';
 import { processMessage, worthAsking } from '../src/process.js';
 import { createExtractor, parseJsonLoose } from '../src/ai.js';
 import { fixtures } from './fixtures.js';
+import { findSentMailbox, mailboxesToRead } from '../src/mailboxes.js';
 
 const NOW = new Date('2026-10-17T09:00:00Z');
 const partners = [
@@ -139,4 +140,15 @@ test('extractCalendar: all-day event anchored to local midnight', () => {
   const { items } = extractCalendar(ics, { now: NOW, timeZone: 'Asia/Kolkata' });
   assert.equal(items[0].allDay, true);
   assert.equal(items[0].startsAt.toISOString(), '2026-10-21T18:30:00.000Z');
+});
+
+test('Sent folder is found by its \\Sent flag, or by name, and added once', () => {
+  const flagged = [{ path: 'INBOX' }, { path: 'INBOX.Gesendet', specialUse: '\\Sent' }, { path: 'INBOX.Sent' }];
+  assert.equal(findSentMailbox(flagged), 'INBOX.Gesendet');
+  const named = [{ path: 'INBOX' }, { path: 'INBOX.Drafts' }, { path: 'INBOX.Sent' }];
+  assert.equal(findSentMailbox(named), 'INBOX.Sent');
+  assert.equal(findSentMailbox([{ path: 'INBOX' }]), null);
+  assert.deepEqual(mailboxesToRead(['INBOX'], named), ['INBOX', 'INBOX.Sent']);
+  assert.deepEqual(mailboxesToRead(['INBOX', 'inbox.sent'], named), ['INBOX', 'inbox.sent']);
+  assert.deepEqual(mailboxesToRead(['INBOX'], named, { includeSent: false }), ['INBOX']);
 });
