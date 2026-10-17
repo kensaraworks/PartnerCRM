@@ -42,6 +42,7 @@ jobs:
           IMAP_USER: ${{ secrets.IMAP_USER }}
           IMAP_PASSWORD: ${{ secrets.IMAP_PASSWORD }}
           MAILBOXES: ${{ vars.MAILBOXES || 'INBOX' }}
+          INCLUDE_SENT: ${{ vars.INCLUDE_SENT || 'true' }}
           MAIL_TIMEZONE: ${{ vars.MAIL_TIMEZONE || 'Asia/Kolkata' }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}

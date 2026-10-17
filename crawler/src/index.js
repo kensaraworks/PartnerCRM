@@ -11,6 +11,7 @@ import { buildPartnerIndex } from './partners.js';
 import { createExtractor } from './ai.js';
 import { processMessage } from './process.js';
 import { createStore } from './store.js';
+import { mailboxesToRead } from './mailboxes.js';
 
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
@@ -84,7 +85,9 @@ async function crawlImap({ store, handle }) {
   });
   await client.connect();
   try {
-    for (const mailbox of cfg.imap.mailboxes) {
+    const mailboxes = mailboxesToRead(cfg.imap.mailboxes, await client.list(), { includeSent: cfg.imap.includeSent });
+    console.log(`Reading: ${mailboxes.join(', ')}`);
+    for (const mailbox of mailboxes) {
       const lock = await client.getMailboxLock(mailbox, { readOnly: true }); // never marks mail as read
       try {
         await crawlMailbox(client, mailbox, { store, handle });

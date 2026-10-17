@@ -17,6 +17,7 @@ export function loadConfig() {
       user: env('IMAP_USER'),
       password: env('IMAP_PASSWORD'),
       mailboxes: env('MAILBOXES', 'INBOX').split(',').map(s => s.trim()).filter(Boolean),
+      includeSent: env('INCLUDE_SENT', 'true') !== 'false', // also read the Sent folder, found automatically
     },
     supabase: {
       url: env('SUPABASE_URL'),
