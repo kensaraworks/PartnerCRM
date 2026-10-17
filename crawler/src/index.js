@@ -9,6 +9,7 @@ import { ImapFlow } from 'imapflow';
 import { loadConfig } from './config.js';
 import { buildPartnerIndex } from './partners.js';
 import { createExtractor } from './ai.js';
+import { withAiCache, AI_CACHE_PREFIX, AI_CACHE_DAYS } from './ai-cache.js';
 import { processMessage } from './process.js';
 import { createStore } from './store.js';
 import { mailboxesToRead } from './mailboxes.js';
@@ -40,7 +41,9 @@ async function main() {
   const partners = partnersFile ? JSON.parse(fs.readFileSync(partnersFile, 'utf8'))
     : store ? await store.partners() : [];
   const partnerIndex = buildPartnerIndex(partners, cfg.imap.user);
-  const extractor = createExtractor(cfg.ai);
+  // AI answers are cached even in a dry run, so the real run after it doesn't ask again
+  const extractor = withAiCache(createExtractor(cfg.ai), store);
+  if (store) await store.pruneState(AI_CACHE_PREFIX, new Date(Date.now() - AI_CACHE_DAYS * 864e5)).catch(() => {});
   if (!extractor.enabled) console.warn('No GEMINI_API_KEY / XAI_API_KEY: only calendar invites will be read.');
 
   const ctx = { partnerIndex, extractor, cfg, selfEmail: cfg.imap.user };
@@ -73,7 +76,7 @@ async function main() {
     stats.aiCalls = extractor.calls;
     if (runId) await store.finishRun(runId, stats, failure?.message);
   }
-  console.log(`Done: ${stats.scanned} emails scanned, ${stats.aiCalls} AI calls, ${stats.upserted} events saved, ${stats.skipped} skipped, ${stats.failed} failed.`);
+  console.log(`Done: ${stats.scanned} emails scanned, ${stats.aiCalls} AI calls, ${extractor.cacheHits} AI answers reused, ${stats.upserted} events saved, ${stats.skipped} skipped, ${stats.failed} failed.`);
   if (failure) throw failure;
 }
 

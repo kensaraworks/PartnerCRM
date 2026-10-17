@@ -86,7 +86,7 @@ export async function processMessage(source, { partnerIndex, extractor, cfg, sel
 
   result.aiUsed = true;
   const { meetings } = await extractor.extract(
-    { from: mail.from?.text, to: mail.to?.text, subject: mail.subject, date: mail.date, text },
+    { messageId, from: mail.from?.text, to: mail.to?.text, subject: mail.subject, date: mail.date, text },
     { timeZone: cfg.timezone, now },
   );
 
