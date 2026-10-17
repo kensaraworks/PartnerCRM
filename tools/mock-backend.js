@@ -49,7 +49,7 @@ window.createMockBackend = function createMockBackend() {
       ev({ source_key: 'demo6', source: 'email-ai', title: 'SoftExpert demo for GRC suite', starts_at: at(3, 14, 0), ends_at: at(3, 15, 0), meeting_link: 'https://meet.google.com/xyz-uvwx-rst', platform: 'Google Meet', organizer: 'india@softexpert.com', partner_id: 'PT-011' }),
     ];
     const lastRun = { id: 1, started_at: new Date(Date.now() - 9 * 60000).toISOString(), finished_at: new Date(Date.now() - 8 * 60000).toISOString(), status: 'ok', emails_scanned: 42, ai_calls: 6, events_upserted: 6 };
-    return { lists, partners, meetings: [], actions: [], opportunities: [], engagements: [], scheduled_events: events, crawl_runs: [lastRun], session: { user: { email: 'demo@localhost' } } };
+    return { lists, partners, meetings: [], actions: [], opportunities: [], engagements: [], scheduled_events: events, crawl_runs: [lastRun], session: { user: { email: 'prince@demo.local' } } };
   }
 
   let db;
@@ -67,6 +67,12 @@ window.createMockBackend = function createMockBackend() {
     async session() { await delay(); return db.session; },
     async signIn(email) { await delay(); db.session = { user: { email } }; persist(); },
     async signOut() { db.session = null; persist(); },
+    // Demo team: prince@… can sync; nitin@… and rudraksh@… can't; other emails aren't on the team
+    async me(email) {
+      const team = { prince: ['Prince', true], nitin: ['Nitin Arora', false], rudraksh: ['Rudraksh', false] };
+      const m = team[email.split(/[@.]/)[0].toLowerCase()];
+      return m ? { full_name: m[0], can_sync: m[1] } : null;
+    },
     async loadAll() {
       await delay();
       return clone({ lists: db.lists, partners: db.partners, meetings: db.meetings, actions: db.actions, opportunities: db.opportunities, engagements: db.engagements });

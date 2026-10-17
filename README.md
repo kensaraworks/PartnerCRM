@@ -4,11 +4,15 @@ A CRM built from `Partner_Meet_Tracker.xlsx`. It covers Partners, Meetings, Acti
 
 | Part | Where it runs | Folder |
 |---|---|---|
-| Web app (static HTML/JS, team sign-in) | Vercel | `public/` |
-| Database + logins | Supabase | `supabase/` |
+| Web app (static HTML/JS, team sign-in) | Vercel (Git integration; CI tests on GitHub Actions) | `public/`, `api/` |
+| Database + logins | Supabase (migrations can be applied from GitHub Actions) | `supabase/` |
 | Mail crawler (IMAP → invites + Gemini/Grok → schedule) | GitHub Actions, on demand (**Sync now** button) | `crawler/`, `.github/workflows/` |
 
 See **[SETUP.md](SETUP.md)** for deployment steps. To preview locally with demo data, run `npm run dev:mock` and open http://localhost:4300.
+
+## Who can use it
+
+Only the three people in `supabase/team.sql` can sign in: Prince, Nitin Arora and Rudraksh. All three can view and edit everything; only Prince sees **Sync now**.
 
 ## Pages
 

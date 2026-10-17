@@ -72,6 +72,9 @@ function createSupabaseBackend({ supabaseUrl, supabaseAnonKey }) {
     async session() { return (await sb.auth.getSession()).data.session; },
     async signIn(email, password) { must(await sb.auth.signInWithPassword({ email, password })); },
     async signOut() { await sb.auth.signOut(); },
+    async me(email) {
+      return must(await sb.from('team_members').select('full_name, can_sync').eq('email', email.toLowerCase()).maybeSingle());
+    },
     async loadAll() {
       const [lists, ...rows] = await Promise.all([
         sb.from('lists').select('*').order('sort'),
@@ -462,7 +465,7 @@ const syncRunning = () => !!SYNC.requestedAt
   || (DB.lastRun?.status === 'running' && Date.now() - new Date(DB.lastRun.started_at) < 15 * 60000);
 
 async function startSync() {
-  if (syncRunning()) return;
+  if (syncRunning() || !ME.can_sync) return;
   SYNC.requestedAt = Date.now();
   route();
   try {
@@ -617,7 +620,7 @@ async function renderSchedule(params) {
       </div>
       <span class="spacer"></span>
       ${syncNoteHtml()}
-      <button class="btn small" id="sync-btn" ${syncRunning() ? 'disabled' : ''} title="Read new emails from the mailbox and update the schedule">${syncRunning() ? 'Syncing…' : 'Sync now'}</button>
+      ${ME.can_sync ? `<button class="btn small" id="sync-btn" ${syncRunning() ? 'disabled' : ''} title="Read new emails from the mailbox and update the schedule">${syncRunning() ? 'Syncing…' : 'Sync now'}</button>` : ''}
     </div>
     <div class="toolbar">
       <div class="seg">${Object.keys(modeLabel).map(m =>
@@ -635,7 +638,7 @@ async function renderSchedule(params) {
       </div>
     </div>`;
 
-  $('#sync-btn').onclick = startSync;
+  if ($('#sync-btn')) $('#sync-btn').onclick = startSync;
   $('#sched-date').onchange = e => e.target.value && (location.hash = `#/schedule?d=${e.target.value}`);
   $$('[data-mode]').forEach(b => b.onclick = () => { SCHED.mode = b.dataset.mode; route(); });
 }
@@ -1082,6 +1085,9 @@ $('#menu-btn').onclick = () => $('#sidebar').classList.toggle('open');
 window.addEventListener('hashchange', () => { route(); window.scrollTo(0, 0); });
 
 // ---------- auth + boot ----------
+// The signed-in person's row in team_members (supabase/team.sql)
+let ME = { full_name: '', can_sync: false };
+
 function showLogin(message) {
   $('#shell').hidden = true;
   $('#login').hidden = false;
@@ -1114,8 +1120,15 @@ async function boot() {
   }
   const session = await backend.session();
   if (!session) return showLogin();
-  $('#user-email').textContent = session.user?.email || '';
   try {
+    const me = await backend.me(session.user?.email || '');
+    if (!me) {
+      await backend.signOut();
+      return showLogin('This account is not on the CRM team. Ask Prince to add you.');
+    }
+    ME = me;
+    $('#user-email').textContent = me.full_name;
+    $('#user-email').title = session.user.email;
     const data = await backend.loadAll();
     DB = { ...DB, ...data, lists: Object.fromEntries(data.lists.map(l => [l.name, l.items])) };
     await loadEvents(todayStr(-7), todayStr(60));
