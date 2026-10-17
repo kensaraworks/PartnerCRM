@@ -384,7 +384,7 @@ function tableHtml(ent, rows, { columns, sort, sortable = false, empty } = {}) {
     return `<th class="${sortable ? 'sortable ' : ''}${cellClass(f) === 'num' ? 'num' : ''}" data-sort="${f.k}">${esc(f.l)}${arrow}</th>`;
   }).join('');
   const body = rows.map(r => `<tr data-href="#/${ent}/${esc(r.id)}" class="${cfg.rowClass ? cfg.rowClass(r) : ''}">${
-    cols.map(f => `<td class="${cellClass(f)}">${cellHtml(f, r)}</td>`).join('')
+    cols.map(f => `<td class="${cellClass(f)}" data-label="${esc(f.l)}">${cellHtml(f, r)}</td>`).join('')
   }</tr>`).join('');
   return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
@@ -1040,7 +1040,7 @@ async function route() {
   const [section = 'dashboard', id] = path.split('/').map(decodeURIComponent);
   const params = new URLSearchParams(query);
   $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === (section || 'dashboard')));
-  $('#sidebar').classList.remove('open');
+  setMenu(false);
 
   const overdue = DB.actions.filter(isOverdue).length;
   $('#nav-overdue').hidden = !overdue;
@@ -1081,7 +1081,11 @@ document.addEventListener('change', e => {
   if (sel && sel.value) updateEvent(sel.dataset.assign, { partner_id: sel.value, partner_locked: true });
 });
 
-$('#menu-btn').onclick = () => $('#sidebar').classList.toggle('open');
+// Phone menu: the sidebar slides in over a backdrop; tap outside or press Esc to close
+const setMenu = open => { $('#sidebar').classList.toggle('open', open); document.body.classList.toggle('menu-open', open); };
+$('#menu-btn').onclick = () => setMenu(!$('#sidebar').classList.contains('open'));
+$('#backdrop').onclick = () => setMenu(false);
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#sidebar').classList.contains('open')) setMenu(false); });
 window.addEventListener('hashchange', () => { route(); window.scrollTo(0, 0); });
 
 // ---------- auth + boot ----------
