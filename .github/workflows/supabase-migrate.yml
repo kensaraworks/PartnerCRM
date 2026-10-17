@@ -1,0 +1,49 @@
+name: Supabase migrate
+
+# Applies new files in supabase/migrations/ (and optionally supabase/seed.sql) to the
+# Supabase project. Manual only. Needs repository secrets SUPABASE_ACCESS_TOKEN,
+# SUPABASE_PROJECT_REF and SUPABASE_DB_PASSWORD (see SETUP.md).
+on:
+  workflow_dispatch:
+    inputs:
+      include_seed:
+        description: 'Also run supabase/seed.sql (safe to repeat: lists are updated, existing partners kept)'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Dry run: only list what would be applied'
+        type: boolean
+        default: false
+
+concurrency:
+  group: supabase-migrate
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Link project
+        run: |
+          [ -f supabase/config.toml ] || supabase init
+          supabase link --project-ref "$SUPABASE_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"
+
+      - name: Push migrations
+        run: |
+          supabase db push --password "$SUPABASE_DB_PASSWORD" \
+            ${{ inputs.include_seed && '--include-seed' || '' }} \
+            ${{ inputs.dry_run && '--dry-run' || '' }}

@@ -5,7 +5,7 @@
 // Env: SUPABASE_URL, SUPABASE_ANON_KEY (or SUPABASE_PUBLISHABLE_KEY),
 //      GH_DISPATCH_TOKEN  fine-grained token, this repo only, "Actions: Read and write"
 //      GH_REPO            owner/name (defaults to the repo Vercel deployed from)
-//      GH_BRANCH          branch holding the workflow (default: main)
+//      GH_BRANCH          branch holding the workflow (default: the repo's default branch)
 
 const WORKFLOW_FILE = 'mail-crawler.yml';
 const RECENT_RUN_MS = 10 * 60 * 1000;
@@ -27,7 +27,6 @@ module.exports = async function handler(req, res) {
   const repo = process.env.GH_REPO
     || (process.env.VERCEL_GIT_REPO_OWNER && process.env.VERCEL_GIT_REPO_SLUG
       ? `${process.env.VERCEL_GIT_REPO_OWNER}/${process.env.VERCEL_GIT_REPO_SLUG}` : null);
-  const branch = process.env.GH_BRANCH || 'main';
   if (!supabaseUrl || !anonKey || !ghToken || !repo) {
     return reply(res, 501, { error: 'Sync now is not configured. Set GH_DISPATCH_TOKEN (and GH_REPO) in Vercel; see SETUP.md.' });
   }
@@ -46,22 +45,27 @@ module.exports = async function handler(req, res) {
     return reply(res, 409, { error: 'A mail sync is already running.' });
   }
 
-  // 3) Start the workflow
+  // 3) Start the workflow on GH_BRANCH, or the repo's default branch (master/main)
+  const ghHeaders = {
+    Authorization: `Bearer ${ghToken}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'partner-crm-sync',
+  };
+  let branch = process.env.GH_BRANCH;
+  if (!branch) {
+    const repoRes = await fetch(`https://api.github.com/repos/${repo}`, { headers: ghHeaders });
+    branch = repoRes.ok ? (await repoRes.json()).default_branch : 'main';
+  }
   const gh = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${WORKFLOW_FILE}/dispatches`, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${ghToken}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'partner-crm-sync',
-      'Content-Type': 'application/json',
-    },
+    headers: { ...ghHeaders, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ref: branch }),
   });
   if (gh.status !== 204) {
     const detail = (await gh.text()).slice(0, 200);
     const hint = gh.status === 401 || gh.status === 403 ? 'Check GH_DISPATCH_TOKEN permissions.'
-      : gh.status === 404 ? 'Check GH_REPO / GH_BRANCH and that the workflow file is pushed.' : '';
+      : gh.status === 404 || gh.status === 422 ? 'Check GH_REPO / GH_BRANCH and that the workflow file is pushed.' : '';
     return reply(res, 502, { error: `GitHub refused to start the sync (${gh.status}). ${hint}`.trim(), detail });
   }
   return reply(res, 202, { ok: true, requestedAt: new Date().toISOString() });
