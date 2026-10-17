@@ -6,7 +6,7 @@
 -- here (delete from public.team_members where email = '…';) and delete their login in Authentication → Users.
 
 insert into public.team_members (email, full_name, can_sync) values
-  ('prince@example.com',       'Prince',      true),
-  ('nitin.arora@example.com',  'Nitin Arora', false),
-  ('rudraksh@example.com',     'Rudraksh',    false)
+  ('prince@kensara.in',        'Prince',      true),
+  ('nitin@kensara.in',         'Nitin Arora', false),
+  ('rudraksh@kensara.in',      'Rudraksh',    false)
 on conflict (email) do update set full_name = excluded.full_name, can_sync = excluded.can_sync;
