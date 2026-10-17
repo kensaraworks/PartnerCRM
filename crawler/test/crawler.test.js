@@ -8,6 +8,7 @@ import { processMessage, worthAsking } from '../src/process.js';
 import { createExtractor, parseJsonLoose } from '../src/ai.js';
 import { fixtures } from './fixtures.js';
 import { findSentMailbox, mailboxesToRead } from '../src/mailboxes.js';
+import { withAiCache } from '../src/ai-cache.js';
 
 const NOW = new Date('2026-10-17T09:00:00Z');
 const partners = [
@@ -151,4 +152,24 @@ test('Sent folder is found by its \\Sent flag, or by name, and added once', () =
   assert.deepEqual(mailboxesToRead(['INBOX'], named), ['INBOX', 'INBOX.Sent']);
   assert.deepEqual(mailboxesToRead(['INBOX', 'inbox.sent'], named), ['INBOX', 'inbox.sent']);
   assert.deepEqual(mailboxesToRead(['INBOX'], named, { includeSent: false }), ['INBOX']);
+});
+
+test('AI answers are cached per email and reused by the next run', async () => {
+  const state = new Map();
+  const store = { getState: async k => state.get(k) ?? null, setState: async (k, v) => { state.set(k, v); } };
+  let calls = 0;
+  const inner = () => ({ enabled: true, calls: 0, exhausted: false,
+    extract: async () => { calls++; return { provider: 'gemini-3.8-flash', meetings: [{ title: 'Call', date: '2026-10-20' }] }; } });
+  const email = { messageId: 'abc@x', from: 'a@b.com', subject: 'Call', date: new Date('2026-10-17T05:00:00Z'), text: 'Tomorrow 3pm?' };
+
+  const run1 = withAiCache(inner(), store);
+  assert.equal((await run1.extract(email, {})).meetings.length, 1);
+  const run2 = withAiCache(inner(), store);
+  const again = await run2.extract(email, {});
+  assert.equal(calls, 1, 'second run must not call the AI again');
+  assert.equal(again.meetings[0].title, 'Call');
+  assert.equal(run2.cacheHits, 1);
+  await run2.extract({ ...email, text: 'Different body' }, {});
+  assert.equal(calls, 2, 'a different email is not served from the cache');
+  assert.ok([...state.keys()].every(k => k.startsWith('ai:')));
 });

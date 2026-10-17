@@ -25,6 +25,10 @@ export function createStore({ url, key }) {
     async setState(key, value) {
       must(await sb.from('crawler_state').upsert({ key, value }));
     },
+    /** Deletes state entries under a prefix not updated since `before` (old AI answers). */
+    async pruneState(prefix, before) {
+      must(await sb.from('crawler_state').delete().like('key', `${prefix}%`).lt('updated_at', before.toISOString()));
+    },
     async startRun() {
       return must(await sb.from('crawl_runs').insert({ status: 'running' }).select('id').single()).id;
     },

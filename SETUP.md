@@ -36,9 +36,9 @@ Setup takes about 20 minutes, in this order. You need accounts on Supabase, Verc
    | `XAI_API_KEY` | from https://console.x.ai (optional; used when Gemini fails or hits its limit) |
 
 3. Optional settings go under **Variables**: `MAIL_TIMEZONE` (default `Asia/Kolkata`), `MAILBOXES` (default `INBOX`; e.g. `INBOX,INBOX.Partners`; the Sent folder is added automatically), `INCLUDE_SENT` (default `true`; `false` stops reading Sent), `GEMINI_MODEL` (default `gemini-3.8-flash`), `GEMINI_FALLBACK_MODEL` (default `gemini-3.5-flash-lite`, tried when the main model is busy or at its free-tier limit; `none` turns it off), `GROK_MODEL` (default `grok-3-mini`) and `IMAP_HOST` (default `imap.hostinger.com`).
-4. Under **Actions → Mail crawler → Run workflow**, tick **Dry run** for the first run. Check that the log lists your meetings, then run it again without Dry run.
+4. Under **Actions → Mail crawler → Run workflow**, tick **Dry run** for the first run. Check that the log lists your meetings, then run it again without Dry run. The dry run's AI answers are cached, so the real run reuses them instead of asking Gemini again and finishes much faster.
 
-The crawler runs **only when started manually**: from the CRM's **Sync now** button, or **Run workflow** on this Actions page. There is no automatic schedule. Each sync reads every email that arrived since the previous one, so nothing is missed between syncs. A very large backlog is spread over several syncs, up to 400 emails each. A sync uses about 1 Actions minute; private repositories get 2,000 free minutes a month.
+The crawler runs **only when started manually**: from the CRM's **Sync now** button, or **Run workflow** on this Actions page. There is no automatic schedule. Each sync reads every email that arrived since the previous one, so nothing is missed between syncs. A very large backlog is spread over several syncs, up to 400 emails each (and up to 40 AI calls each; emails over that wait for the next sync). Each email's AI answer is remembered for 60 days, so an email is never sent to the AI twice. A sync uses about 1 Actions minute; private repositories get 2,000 free minutes a month.
 
 ## 3. Vercel (the CRM website)
 

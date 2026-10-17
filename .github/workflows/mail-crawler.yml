@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Dry run: write nothing, print found meetings to the log (keep the repo private)'
+        description: 'Dry run: save nothing to the schedule, print found meetings to the log (keep the repo private). AI answers are still cached for the next run.'
         type: boolean
         default: false
 
