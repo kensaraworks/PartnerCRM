@@ -92,6 +92,29 @@ test('plain-text email goes to the AI; proposed slots become tentative, partner 
   assert.equal(r.partner_id, 'PT-013');
 });
 
+test('main Gemini model falls back to the backup model, and a 429 skips it for the rest of the run', async () => {
+  const calls = [];
+  const bodies = [];
+  const fakeFetch = async (url, init) => {
+    calls.push(url);
+    bodies.push(JSON.parse(init.body));
+    if (url.includes('gemini-3.8-flash')) return new Response('{"error":"quota"}', { status: 429 });
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"meetings":[]}' }] } }] }), { status: 200 });
+  };
+  const extractor = createExtractor({
+    geminiKey: 'g', geminiModel: 'gemini-3.8-flash', geminiFallbackModel: 'gemini-3.5-flash-lite',
+    minIntervalMs: 0, geminiMinIntervalMs: 0, maxCallsPerRun: 10, maxBodyChars: 6000,
+  }, { fetchImpl: fakeFetch, sleep: async () => {} });
+  const email = { subject: 'Call', text: 'Can we talk tomorrow at 3?', date: new Date('2026-10-17T05:00:00Z') };
+  const first = await extractor.extract(email, { timeZone: 'Asia/Kolkata' });
+  assert.equal(first.provider, 'gemini-3.5-flash-lite');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(bodies[0].generationConfig.thinkingConfig, { thinkingLevel: 'low' });
+  await extractor.extract(email, { timeZone: 'Asia/Kolkata' });
+  assert.equal(calls.length, 3, 'the rate-limited main model is not retried in the same run');
+  assert.match(calls[2], /gemini-3\.5-flash-lite/);
+});
+
 test('newsletters are not sent to the AI', async () => {
   let called = false;
   const extractor = { enabled: true, extract: async () => { called = true; return { meetings: [] }; } };

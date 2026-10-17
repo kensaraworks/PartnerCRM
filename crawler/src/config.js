@@ -24,10 +24,13 @@ export function loadConfig() {
     },
     ai: {
       geminiKey: env('GEMINI_API_KEY'),
-      geminiModel: env('GEMINI_MODEL', 'gemini-2.5-flash'),
+      geminiModel: env('GEMINI_MODEL', 'gemini-3.8-flash'),
+      // Backup when the main model is busy or at its free-tier limit; "none" turns it off
+      geminiFallbackModel: env('GEMINI_FALLBACK_MODEL', 'gemini-3.5-flash-lite').replace(/^none$/i, ''),
+      geminiMinIntervalMs: int('GEMINI_MIN_INTERVAL_MS', 12500), // main model's free tier allows about 5 requests a minute
       grokKey: env('XAI_API_KEY', env('GROK_API_KEY')),
       grokModel: env('GROK_MODEL', 'grok-3-mini'),
-      minIntervalMs: int('AI_MIN_INTERVAL_MS', 4500), // stays under free-tier requests-per-minute limits
+      minIntervalMs: int('AI_MIN_INTERVAL_MS', 4500), // backup model and Grok: stays under free-tier requests-per-minute limits
       maxCallsPerRun: int('AI_MAX_CALLS_PER_RUN', 40),
       maxBodyChars: int('AI_MAX_BODY_CHARS', 6000),
     },

@@ -1,4 +1,4 @@
-// Plain-text emails -> meetings, using Gemini (primary) and Grok (fallback) free tiers.
+// Plain-text emails -> meetings, using Gemini free-tier models (main, then backup) and Grok as the last fallback.
 import { dateInZone } from './time.js';
 
 const SYSTEM = `You extract scheduled business meetings from one email. Reply with JSON only, no prose.`;
@@ -38,7 +38,7 @@ export function parseJsonLoose(text) {
 }
 
 class AiError extends Error {
-  constructor(message, retryable) { super(message); this.retryable = retryable; }
+  constructor(message, retryable, status) { super(message); this.retryable = retryable; this.status = status; }
 }
 
 async function postJson(fetchImpl, url, headers, body) {
@@ -46,17 +46,20 @@ async function postJson(fetchImpl, url, headers, body) {
   const text = await res.text();
   if (!res.ok) {
     const retryable = res.status === 429 || res.status >= 500;
-    throw new AiError(`HTTP ${res.status}: ${text.slice(0, 300)}`, retryable);
+    throw new AiError(`HTTP ${res.status}: ${text.slice(0, 300)}`, retryable, res.status);
   }
   return JSON.parse(text);
 }
 
-async function callGemini(prompt, cfg, fetchImpl) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.geminiModel)}:generateContent`;
+async function callGemini(prompt, cfg, fetchImpl, model) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const generationConfig = { temperature: 0, responseMimeType: 'application/json' };
+  // Gemini 3.x: low thinking is enough for date extraction and keeps replies fast
+  if (/^gemini-3/.test(model)) generationConfig.thinkingConfig = { thinkingLevel: 'low' };
   const data = await postJson(fetchImpl, url, { 'x-goog-api-key': cfg.geminiKey }, {
     systemInstruction: { parts: [{ text: SYSTEM }] },
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+    generationConfig,
   });
   const text = data.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
   return parseJsonLoose(text);
@@ -71,12 +74,22 @@ async function callGrok(prompt, cfg, fetchImpl) {
   return parseJsonLoose(data.choices?.[0]?.message?.content);
 }
 
-/** Creates an extractor that spaces out calls and falls back from Gemini to Grok. */
+/**
+ * Creates an extractor that spaces out calls and falls back from the main Gemini model
+ * to the backup Gemini model, then Grok. A provider that answers 429 (free-tier limit
+ * reached) is skipped for the rest of the run.
+ */
 export function createExtractor(cfg, { fetchImpl = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
   const providers = [];
-  if (cfg.geminiKey) providers.push(['gemini', callGemini]);
+  if (cfg.geminiKey) {
+    providers.push([cfg.geminiModel, (p, c, f) => callGemini(p, c, f, cfg.geminiModel), cfg.geminiMinIntervalMs]);
+    if (cfg.geminiFallbackModel && cfg.geminiFallbackModel !== cfg.geminiModel) {
+      providers.push([cfg.geminiFallbackModel, (p, c, f) => callGemini(p, c, f, cfg.geminiFallbackModel)]);
+    }
+  }
   if (cfg.grokKey) providers.push(['grok', callGrok]);
   const lastCall = {};
+  const limited = new Set();
   let calls = 0;
 
   return {
@@ -88,8 +101,9 @@ export function createExtractor(cfg, { fetchImpl = fetch, sleep = ms => new Prom
       if (calls >= cfg.maxCallsPerRun) throw new AiError('AI call budget for this run used up', true);
       const prompt = buildPrompt(email, { ...opts, maxBodyChars: cfg.maxBodyChars });
       const errors = [];
-      for (const [name, fn] of providers) {
-        const wait = (lastCall[name] || 0) + cfg.minIntervalMs - Date.now();
+      for (const [name, fn, interval = cfg.minIntervalMs] of providers) {
+        if (limited.has(name)) continue;
+        const wait = (lastCall[name] || 0) + interval - Date.now();
         if (wait > 0) await sleep(wait);
         lastCall[name] = Date.now();
         calls++;
@@ -98,6 +112,7 @@ export function createExtractor(cfg, { fetchImpl = fetch, sleep = ms => new Prom
           return { provider: name, meetings: Array.isArray(out?.meetings) ? out.meetings : [] };
         } catch (err) {
           errors.push(`${name}: ${err.message}`);
+          if (err.status === 429) limited.add(name);
           if (calls >= cfg.maxCallsPerRun) break;
         }
       }

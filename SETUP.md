@@ -35,7 +35,7 @@ Setup takes about 20 minutes, in this order. You need accounts on Supabase, Verc
    | `GEMINI_API_KEY` | from https://aistudio.google.com/apikey |
    | `XAI_API_KEY` | from https://console.x.ai (optional; used when Gemini fails or hits its limit) |
 
-3. Optional settings go under **Variables**: `MAIL_TIMEZONE` (default `Asia/Kolkata`), `MAILBOXES` (default `INBOX`; e.g. `INBOX,INBOX.Partners`), `GEMINI_MODEL` (default `gemini-2.5-flash`), `GROK_MODEL` (default `grok-3-mini`) and `IMAP_HOST` (default `imap.hostinger.com`).
+3. Optional settings go under **Variables**: `MAIL_TIMEZONE` (default `Asia/Kolkata`), `MAILBOXES` (default `INBOX`; e.g. `INBOX,INBOX.Partners`), `GEMINI_MODEL` (default `gemini-3.8-flash`), `GEMINI_FALLBACK_MODEL` (default `gemini-3.5-flash-lite`, tried when the main model is busy or at its free-tier limit; `none` turns it off), `GROK_MODEL` (default `grok-3-mini`) and `IMAP_HOST` (default `imap.hostinger.com`).
 4. Under **Actions → Mail crawler → Run workflow**, tick **Dry run** for the first run. Check that the log lists your meetings, then run it again without Dry run.
 
 The crawler runs **only when started manually**: from the CRM's **Sync now** button, or **Run workflow** on this Actions page. There is no automatic schedule. Each sync reads every email that arrived since the previous one, so nothing is missed between syncs. A very large backlog is spread over several syncs, up to 400 emails each. A sync uses about 1 Actions minute; private repositories get 2,000 free minutes a month.
@@ -72,7 +72,7 @@ The button appears only for team members with sync rights (Prince); the server c
 
 - The crawler signs in to Hostinger over **IMAP** with read-only access. It never marks mail as read, moves it or deletes it.
 - **Calendar invites** (Google Calendar, Outlook/Teams, Zoom) are read exactly, whether or not you accepted them. This covers recurring series and cancellations. "Not responded" shows when you haven't replied.
-- **Plain-text emails** that look like meeting arrangements are sent to **Gemini**. If Gemini fails or hits its limit, they go to **Grok**. Offered-but-unconfirmed slots show as *Proposed*.
+- **Plain-text emails** that look like meeting arrangements are sent to **Gemini**. If `gemini-3.8-flash` is busy or hits its free-tier limit, they go to `gemini-3.5-flash-lite`, then to **Grok**. Offered-but-unconfirmed slots show as *Proposed*.
 - **Partners and prospects are recognised** from the sender's or organiser's email domain matched against each company's website. If a company emails from another domain, add it in its **Other email domains** field.
 - On the Schedule page, a meeting with an unknown company can be **linked** to an existing partner or prospect, or turned into a new prospect with **Add as new prospect**. **✕** hides a meeting that isn't relevant. **Log meeting** turns an event into a Meeting Log record.
 
