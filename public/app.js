@@ -1115,7 +1115,7 @@ $('#signout-btn').onclick = async () => { await backend.signOut(); showLogin(); 
 
 async function boot() {
   if (!backend) {
-    document.body.innerHTML = '<div class="login"><div class="login-card"><div class="brand"><span class="logo">P</span><span>Partner CRM</span></div><p class="login-sub">Not configured: set SUPABASE_URL and SUPABASE_ANON_KEY (see SETUP.md).</p></div></div>';
+    document.body.innerHTML = '<div class="login"><div class="login-card"><img class="login-logo" src="brand/kensara-logo.png" alt="Kensara"><div class="login-title">Partner CRM</div><p class="login-sub">Not configured: set SUPABASE_URL and SUPABASE_ANON_KEY (see SETUP.md).</p></div></div>';
     return;
   }
   const session = await backend.session();
