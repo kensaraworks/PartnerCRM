@@ -1,6 +1,6 @@
 // POST /api/sync — starts the "Mail crawler" GitHub Actions workflow on demand.
 // Runs as a Vercel serverless function (and inside server.js for local dev).
-// Only signed-in CRM users can call it; the GitHub token never reaches the browser.
+// Only team members with can_sync (supabase/team.sql) can call it; the GitHub token never reaches the browser.
 //
 // Env: SUPABASE_URL, SUPABASE_ANON_KEY (or SUPABASE_PUBLISHABLE_KEY),
 //      GH_DISPATCH_TOKEN  fine-grained token, this repo only, "Actions: Read and write"
@@ -31,12 +31,20 @@ module.exports = async function handler(req, res) {
     return reply(res, 501, { error: 'Sync now is not configured. Set GH_DISPATCH_TOKEN (and GH_REPO) in Vercel; see SETUP.md.' });
   }
 
-  // 1) Caller must be a signed-in CRM user
+  // 1) Caller must be a signed-in team member with sync rights
   const jwt = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!jwt) return reply(res, 401, { error: 'Sign in first.' });
   const sb = (path) => fetch(`${supabaseUrl}${path}`, { headers: { apikey: anonKey, Authorization: `Bearer ${jwt}` } });
   const userRes = await sb('/auth/v1/user');
   if (!userRes.ok) return reply(res, 401, { error: 'Your session has expired. Sign in again.' });
+  const syncRes = await fetch(`${supabaseUrl}/rest/v1/rpc/can_sync`, {
+    method: 'POST',
+    headers: { apikey: anonKey, Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  if (!syncRes.ok || (await syncRes.json()) !== true) {
+    return reply(res, 403, { error: 'Your account is not allowed to start a mail sync.' });
+  }
 
   // 2) Don't start another run while one is in progress
   const runsRes = await sb('/rest/v1/crawl_runs?select=status,started_at&order=started_at.desc&limit=1');

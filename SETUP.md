@@ -5,12 +5,17 @@ Setup takes about 20 minutes, in this order. You need accounts on Supabase, Verc
 ## 1. Supabase (database and logins)
 
 1. Create a project at https://supabase.com and choose the **Mumbai (ap-south-1)** region.
-2. Open **SQL Editor** and run these two files in order:
-   - `supabase/migrations/20261017000000_init.sql` creates the tables and security rules.
-   - `supabase/seed.sql` adds the dropdown lists and your 11 partners.
-   Or let GitHub Actions do it: after step 2 below, add the secrets `SUPABASE_ACCESS_TOKEN` (https://supabase.com/dashboard/account/tokens), `SUPABASE_PROJECT_REF` (the ID in your project URL) and `SUPABASE_DB_PASSWORD` (the database password you chose), then run **Actions → Supabase migrate** with **Also run seed.sql** ticked. Later schema changes go in new files under `supabase/migrations/` and are applied by running the same workflow. Use one route or the other: if you ran the SQL by hand, the workflow would try to create the tables again and fail.
+2. Open **SQL Editor** and run these files in order:
+   - `supabase/migrations/20261017000000_init.sql` creates the tables.
+   - `supabase/migrations/20261017010000_team.sql` limits the CRM to the people in the team list, and **Sync now** to those allowed to sync.
+   - `supabase/seed.sql` adds the dropdown lists and your 11 companies.
+   - `supabase/team.sql` is the team list: Prince (can sync), Nitin Arora and Rudraksh. **Put their real email addresses in it first.**
+
+   Or let GitHub Actions run the first three: after step 2 below, add the secrets `SUPABASE_ACCESS_TOKEN` (https://supabase.com/dashboard/account/tokens), `SUPABASE_PROJECT_REF` (the ID in your project URL) and `SUPABASE_DB_PASSWORD` (the database password you chose), then run **Actions → Supabase migrate** with **Also run seed.sql** ticked. Then run `supabase/team.sql` in the SQL Editor. Use one route or the other: if you ran the SQL by hand, the workflow would try to create the tables again and fail.
 3. Under **Authentication → Sign In / Providers**, turn **off** "Allow new users to sign up". Only people you add can then sign in.
-4. Under **Authentication → Users → Add user → Create new user**, add each team member with an email and password, and tick "Auto confirm".
+4. Under **Authentication → Users → Add user → Create new user**, create a login for each of the three, using **the same email as in `team.sql`**, a password, and "Auto confirm" ticked. Send each person their password; the CRM's sign-in page is where they use it.
+
+   A login whose email isn't in `team.sql` is signed straight out with "This account is not on the CRM team". To change who can sync or add someone later, edit `team.sql` and run it again.
 5. Under **Project Settings → API Keys**, copy:
    - **Project URL**
    - the **anon / publishable** key. This goes to Vercel and is safe in the browser.
@@ -61,7 +66,7 @@ The Schedule page's **Sync now** button is the normal way to run the crawler. Pr
    - `GH_REPO` = `kensaraworks/PartnerCRM`. Optional when Vercel deploys from that repo.
    - `GH_BRANCH`: optional. Defaults to the repository's default branch (`master`).
 
-The button only works for signed-in users, and the token stays on Vercel's server. A sync takes about 1–2 minutes, mostly while GitHub starts a machine. The page shows "Syncing mail…" and refreshes on its own when the run finishes. Pressing it while a run is in progress does nothing.
+The button appears only for team members with sync rights (Prince); the server checks this too, and the token stays on Vercel's server. A sync takes about 1–2 minutes, mostly while GitHub starts a machine. The page shows "Syncing mail…" and refreshes on its own when the run finishes. Pressing it while a run is in progress does nothing.
 
 ## How the Schedule is built
 
