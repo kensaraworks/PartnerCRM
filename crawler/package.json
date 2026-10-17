@@ -1,0 +1,21 @@
+{
+  "name": "partner-crm-mail-crawler",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Reads the Hostinger mailbox over IMAP and writes partner meetings to Supabase",
+  "scripts": {
+    "start": "node src/index.js",
+    "dry-run": "node --env-file=.env src/index.js --dry-run",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.118.0",
+    "imapflow": "^2.5.2",
+    "mailparser": "^3.9.40",
+    "node-ical": "^0.27.3"
+  }
+}

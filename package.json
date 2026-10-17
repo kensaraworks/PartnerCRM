@@ -1,0 +1,12 @@
+{
+  "name": "partner-crm",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Partner CRM (Supabase + Vercel) with a mail-driven meeting schedule",
+  "scripts": {
+    "build": "node scripts/build-config.js",
+    "dev": "node --env-file=.env scripts/build-config.js && node --env-file=.env server.js",
+    "dev:mock": "node server.js --mock"
+  },
+  "engines": { "node": ">=20" }
+}

@@ -1,0 +1,66 @@
+// Writes crawler results to Supabase (service-role key; bypasses RLS).
+import { createClient } from '@supabase/supabase-js';
+
+const NEAR_MS = 15 * 60 * 1000;
+
+export function createStore({ url, key }) {
+  const sb = createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
+  const must = ({ data, error }) => { if (error) throw new Error(`Supabase: ${error.message}`); return data; };
+
+  async function nearby(row) {
+    const t = new Date(row.starts_at).getTime();
+    return must(await sb.from('scheduled_events').select('id, source, source_key, partner_id, meeting_link, logged_meeting_id')
+      .gte('starts_at', new Date(t - NEAR_MS).toISOString()).lte('starts_at', new Date(t + NEAR_MS).toISOString())
+      .neq('source_key', row.source_key));
+  }
+  const sameMeeting = (a, b) => (a.partner_id && a.partner_id === b.partner_id) || (a.meeting_link && a.meeting_link === b.meeting_link);
+
+  return {
+    async partners() {
+      return must(await sb.from('partners').select('id, company, website, email, email_domains'));
+    },
+    async getState(key) {
+      return must(await sb.from('crawler_state').select('value').eq('key', key).maybeSingle())?.value || null;
+    },
+    async setState(key, value) {
+      must(await sb.from('crawler_state').upsert({ key, value }));
+    },
+    async startRun() {
+      return must(await sb.from('crawl_runs').insert({ status: 'running' }).select('id').single()).id;
+    },
+    async finishRun(id, stats, error) {
+      must(await sb.from('crawl_runs').update({
+        finished_at: new Date().toISOString(), status: error ? 'error' : 'ok', error: error ? String(error).slice(0, 1000) : null,
+        emails_scanned: stats.scanned, ai_calls: stats.aiCalls, events_upserted: stats.upserted,
+      }).eq('id', id));
+    },
+
+    /** Upsert one event without undoing what people changed in the CRM. Returns true if written. */
+    async saveEvent(row) {
+      row = { ...row };
+      const existing = must(await sb.from('scheduled_events').select('id, partner_locked, status').eq('source_key', row.source_key).maybeSingle());
+      if (existing?.partner_locked) delete row.partner_id;
+      if (existing?.status === 'dismissed' && row.status !== 'cancelled') delete row.status;
+
+      if (!existing) {
+        const near = (await nearby(row)).filter(n => sameMeeting(n, row));
+        // A text email about a meeting we already have from an invite: skip it
+        if (row.source === 'email-ai' && near.length) return false;
+        // An invite for a meeting we earlier guessed from text: replace the guess
+        if (row.source === 'invite') {
+          const guesses = near.filter(n => n.source === 'email-ai' && !n.logged_meeting_id).map(n => n.id);
+          if (guesses.length) must(await sb.from('scheduled_events').delete().in('id', guesses));
+        }
+      }
+      must(await sb.from('scheduled_events').upsert(row, { onConflict: 'source_key' }));
+      return true;
+    },
+
+    /** Cancel every stored occurrence of an invite series (key `ics:<uid>` or `ics:<uid>:<occurrence>`). */
+    async cancelSeries(key) {
+      const escaped = key.replace(/[\\%_]/g, m => `\\${m}`);
+      must(await sb.from('scheduled_events').update({ status: 'cancelled' }).eq('source_key', key));
+      must(await sb.from('scheduled_events').update({ status: 'cancelled' }).like('source_key', `${escaped}:%`));
+    },
+  };
+}

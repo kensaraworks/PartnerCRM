@@ -1,0 +1,51 @@
+name: Mail crawler
+
+# Runs only when started manually: the CRM's "Sync now" button (via /api/sync)
+# or "Run workflow" on the GitHub Actions tab. There is no automatic schedule.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: write nothing, print found meetings to the log (keep the repo private)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: mail-crawler
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: crawler
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crawler/package-lock.json
+
+      - run: npm ci
+
+      - name: Read mailbox and update schedule
+        run: node src/index.js ${{ inputs.dry_run && '--dry-run' || '' }}
+        env:
+          IMAP_HOST: ${{ vars.IMAP_HOST || 'imap.hostinger.com' }}
+          IMAP_USER: ${{ secrets.IMAP_USER }}
+          IMAP_PASSWORD: ${{ secrets.IMAP_PASSWORD }}
+          MAILBOXES: ${{ vars.MAILBOXES || 'INBOX' }}
+          MAIL_TIMEZONE: ${{ vars.MAIL_TIMEZONE || 'Asia/Kolkata' }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+          GROK_MODEL: ${{ vars.GROK_MODEL }}

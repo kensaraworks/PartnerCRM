@@ -1,0 +1,148 @@
+// Mail crawler entry point.
+//   node src/index.js                         normal run (IMAP -> Supabase), used by GitHub Actions
+//   node src/index.js --dry-run               read mail, print what would be saved, write nothing
+//   node src/index.js --dry-run --eml a.eml b.eml [--partners partners.json]   test on saved emails
+//
+// Logs only counts and IDs, never subjects or addresses: GitHub Actions logs may be visible to others.
+import fs from 'node:fs';
+import { ImapFlow } from 'imapflow';
+import { loadConfig } from './config.js';
+import { buildPartnerIndex } from './partners.js';
+import { createExtractor } from './ai.js';
+import { processMessage } from './process.js';
+import { createStore } from './store.js';
+
+const args = process.argv.slice(2);
+const dryRun = args.includes('--dry-run');
+const flagValues = flag => {
+  const i = args.indexOf(flag);
+  if (i < 0) return [];
+  const out = [];
+  for (let j = i + 1; j < args.length && !args[j].startsWith('--'); j++) out.push(args[j]);
+  return out;
+};
+const emlFiles = flagValues('--eml');
+const partnersFile = flagValues('--partners')[0];
+
+const cfg = loadConfig();
+const stats = { scanned: 0, aiCalls: 0, upserted: 0, skipped: 0, failed: 0 };
+
+function need(value, name) {
+  if (!value) { console.error(`Missing ${name}. See SETUP.md.`); process.exit(1); }
+}
+
+async function main() {
+  const useSupabase = !!(cfg.supabase.url && cfg.supabase.key);
+  if (!dryRun) need(useSupabase, 'SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY');
+  const store = useSupabase ? createStore(cfg.supabase) : null;
+
+  const partners = partnersFile ? JSON.parse(fs.readFileSync(partnersFile, 'utf8'))
+    : store ? await store.partners() : [];
+  const partnerIndex = buildPartnerIndex(partners, cfg.imap.user);
+  const extractor = createExtractor(cfg.ai);
+  if (!extractor.enabled) console.warn('No GEMINI_API_KEY / XAI_API_KEY: only calendar invites will be read.');
+
+  const ctx = { partnerIndex, extractor, cfg, selfEmail: cfg.imap.user };
+
+  async function handle(source, label) {
+    stats.scanned++;
+    const res = await processMessage(source, ctx);
+    if (res.skipped) stats.skipped++;
+    if (dryRun) {
+      if (res.rows.length || res.seriesCancellations.length) console.log(`\n${label}:`, JSON.stringify(res, null, 2));
+      return;
+    }
+    for (const key of res.seriesCancellations) await store.cancelSeries(key);
+    for (const row of res.rows) if (await store.saveEvent(row)) stats.upserted++;
+  }
+
+  const runId = !dryRun ? await store.startRun() : null;
+  let failure = null;
+  try {
+    if (emlFiles.length) {
+      for (const f of emlFiles) await handle(fs.readFileSync(f), f);
+    } else {
+      need(cfg.imap.user, 'IMAP_USER');
+      need(cfg.imap.password, 'IMAP_PASSWORD');
+      await crawlImap({ store, handle });
+    }
+  } catch (err) {
+    failure = err;
+  } finally {
+    stats.aiCalls = extractor.calls;
+    if (runId) await store.finishRun(runId, stats, failure?.message);
+  }
+  console.log(`Done: ${stats.scanned} emails scanned, ${stats.aiCalls} AI calls, ${stats.upserted} events saved, ${stats.skipped} skipped, ${stats.failed} failed.`);
+  if (failure) throw failure;
+}
+
+async function crawlImap({ store, handle }) {
+  const client = new ImapFlow({
+    host: cfg.imap.host, port: cfg.imap.port, secure: cfg.imap.secure,
+    auth: { user: cfg.imap.user, pass: cfg.imap.password },
+    logger: false,
+  });
+  await client.connect();
+  try {
+    for (const mailbox of cfg.imap.mailboxes) {
+      const lock = await client.getMailboxLock(mailbox, { readOnly: true }); // never marks mail as read
+      try {
+        await crawlMailbox(client, mailbox, { store, handle });
+      } finally {
+        lock.release();
+      }
+    }
+  } finally {
+    await client.logout().catch(() => {});
+  }
+}
+
+async function crawlMailbox(client, mailbox, { store, handle }) {
+  const stateKey = `imap:${cfg.imap.user}:${mailbox}`;
+  const uidValidity = String(client.mailbox.uidValidity);
+  let state = store ? await store.getState(stateKey) : null;
+  let newUids;
+
+  if (state && state.uidValidity === uidValidity) {
+    newUids = (await client.search({ uid: `${state.lastUid + 1}:*` }, { uid: true }) || []).filter(u => u > state.lastUid);
+  } else {
+    const since = new Date(Date.now() - cfg.lookbackDays * 864e5);
+    newUids = await client.search({ since }, { uid: true }) || [];
+    state = { uidValidity, lastUid: 0, retry: {} };
+    console.log(`${mailbox}: first run, reading the last ${cfg.lookbackDays} days`);
+  }
+  state.retry ||= {};
+
+  const retryUids = Object.keys(state.retry).map(Number);
+  const queue = [...new Set([...retryUids, ...newUids])].sort((a, b) => a - b).slice(0, cfg.maxMessagesPerRun);
+  console.log(`${mailbox}: ${newUids.length} new, ${retryUids.length} to retry, processing ${queue.length}`);
+  if (!queue.length) { if (store && !dryRun) await store.setState(stateKey, state); return; }
+
+  const sizes = {};
+  for await (const m of client.fetch(queue.join(','), { uid: true, size: true }, { uid: true })) sizes[m.uid] = m.size;
+
+  let sinceSave = 0;
+  for (const uid of queue) {
+    try {
+      if ((sizes[uid] || 0) <= cfg.maxMessageBytes) {
+        const msg = await client.fetchOne(String(uid), { source: true }, { uid: true });
+        if (msg?.source) await handle(msg.source, `${mailbox} uid ${uid}`);
+      }
+      delete state.retry[uid];
+    } catch (err) {
+      stats.failed++;
+      const tries = (state.retry[uid] || 0) + 1;
+      if (err.retryable && tries < 4) state.retry[uid] = tries;
+      else delete state.retry[uid];
+      console.warn(`${mailbox} uid ${uid}: ${err.retryable ? 'will retry' : 'skipped'} (${String(err.message).slice(0, 160)})`);
+    }
+    if (!retryUids.includes(uid)) state.lastUid = Math.max(state.lastUid, uid);
+    if (store && !dryRun && ++sinceSave >= 20) { await store.setState(stateKey, state); sinceSave = 0; }
+  }
+  if (store && !dryRun) await store.setState(stateKey, state);
+}
+
+main().catch(err => {
+  console.error('Crawler failed:', err.message);
+  process.exit(1);
+});

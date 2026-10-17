@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "partner-crm-mock", "runtimeExecutable": "node", "runtimeArgs": ["server.js", "--mock"], "port": 4300 }
+  ]
+}

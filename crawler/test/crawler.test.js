@@ -1,0 +1,119 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { findMeetingLinks } from '../src/links.js';
+import { zonedTimeToUtc } from '../src/time.js';
+import { buildPartnerIndex } from '../src/partners.js';
+import { extractCalendar } from '../src/ics.js';
+import { processMessage, worthAsking } from '../src/process.js';
+import { createExtractor, parseJsonLoose } from '../src/ai.js';
+import { fixtures } from './fixtures.js';
+
+const NOW = new Date('2026-10-17T09:00:00Z');
+const partners = [
+  { id: 'PT-004', company: 'TCSA', website: 'https://tcsa.in' },
+  { id: 'PT-009', company: 'Automation Anywhere', website: 'https://www.automationanywhere.com' },
+  { id: 'PT-013', company: 'CertPro', website: 'https://certpro.com' },
+  { id: 'PT-006', company: 'BSI', website: 'https://www.bsigroup.com', email_domains: 'bsi-training.in' },
+];
+const cfg = { timezone: 'Asia/Kolkata', lookaheadDays: 90 };
+const ctx = (extractor = null) => ({ partnerIndex: buildPartnerIndex(partners, 'me@ourco.in'), extractor, cfg, selfEmail: 'me@ourco.in', now: NOW });
+
+test('meeting links: platforms, html entities, trailing punctuation', () => {
+  const links = findMeetingLinks('Join: https://meet.google.com/abc-defg-hij. Or <a href="https://us02web.zoom.us/j/8123?pwd=x&amp;a=1">zoom</a>');
+  assert.deepEqual(links, [
+    { url: 'https://meet.google.com/abc-defg-hij', platform: 'Google Meet' },
+    { url: 'https://us02web.zoom.us/j/8123?pwd=x&a=1', platform: 'Zoom' },
+  ]);
+});
+
+test('time zone conversion', () => {
+  assert.equal(zonedTimeToUtc('2026-10-20', '15:30', 'Asia/Kolkata').toISOString(), '2026-10-20T10:00:00.000Z');
+  assert.equal(zonedTimeToUtc('2026-10-20', '09:00', 'Asia/Kuala_Lumpur').toISOString(), '2026-10-20T01:00:00.000Z');
+  assert.equal(zonedTimeToUtc('2026-07-01', '10:00', 'Europe/London').toISOString(), '2026-07-01T09:00:00.000Z'); // BST
+});
+
+test('partner matching by website domain, subdomain, extra domain; ignores own and free-mail domains', () => {
+  const idx = buildPartnerIndex([...partners, { id: 'PT-099', company: 'Gmail user', email: 'someone@gmail.com' }], 'me@ourco.in');
+  assert.equal(idx.match(['Ravi <ravi@tcsa.in>']), 'PT-004');
+  assert.equal(idx.match(['x@mail.automationanywhere.com']), 'PT-009');
+  assert.equal(idx.match(['trainer@bsi-training.in']), 'PT-006');
+  assert.equal(idx.match(['colleague@ourco.in', 'other@gmail.com']), null);
+  assert.equal(idx.match(['someone@gmail.com']), 'PT-099'); // exact contact email still matches
+});
+
+test('Google Calendar invite (not yet accepted) -> confirmed event with Meet link, RSVP needs-action, partner', async () => {
+  const res = await processMessage(fixtures.googleInvite, ctx());
+  assert.equal(res.rows.length, 1);
+  const r = res.rows[0];
+  assert.equal(r.source, 'invite');
+  assert.equal(r.title, 'ISO 27001 joint offering - intro');
+  assert.equal(r.starts_at, '2026-10-20T05:00:00.000Z'); // 10:30 IST
+  assert.equal(r.ends_at, '2026-10-20T05:45:00.000Z');
+  assert.equal(r.meeting_link, 'https://meet.google.com/abc-defg-hij');
+  assert.equal(r.platform, 'Google Meet');
+  assert.equal(r.rsvp, 'needs-action');
+  assert.equal(r.partner_id, 'PT-004');
+  assert.equal(r.status, 'confirmed');
+});
+
+test('recurring Teams invite expands occurrences, honours EXDATE', async () => {
+  const res = await processMessage(fixtures.recurringTeams, ctx());
+  const starts = res.rows.map(r => r.starts_at);
+  assert.ok(starts.includes('2026-10-21T09:30:00.000Z'));   // Wed 15:00 IST
+  assert.ok(!starts.includes('2026-10-28T09:30:00.000Z'));  // EXDATE
+  assert.ok(starts.includes('2026-11-04T09:30:00.000Z'));
+  assert.equal(res.rows.length, 3); // COUNT=4 minus one EXDATE
+  assert.ok(res.rows.every(r => r.platform === 'Microsoft Teams' && r.partner_id === 'PT-009'));
+  assert.equal(new Set(res.rows.map(r => r.source_key)).size, 3);
+});
+
+test('cancellation invite cancels the whole series', async () => {
+  const res = await processMessage(fixtures.cancelInvite, ctx());
+  assert.deepEqual(res.seriesCancellations, ['ics:weekly-aa-sync@automationanywhere.com']);
+  assert.ok(res.rows.every(r => r.status === 'cancelled'));
+});
+
+test('plain-text email goes to the AI; proposed slots become tentative, partner matched', async () => {
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push(url);
+    if (url.includes('generativelanguage')) return new Response('{"error":"quota"}', { status: 429 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: '```json\n{"meetings":[{"title":"SOC 2 referral discussion","date":"2026-10-20","start_time":"15:00","end_time":"15:30","timezone":"Asia/Kolkata","meeting_link":"https://zoom.us/j/1234567890","status":"proposed","confidence":0.9}]}\n```' } }] }), { status: 200 });
+  };
+  const extractor = createExtractor({ geminiKey: 'g', geminiModel: 'm', grokKey: 'x', grokModel: 'm', minIntervalMs: 0, maxCallsPerRun: 10, maxBodyChars: 6000 }, { fetchImpl: fakeFetch, sleep: async () => {} });
+  const res = await processMessage(fixtures.plainText, ctx(extractor));
+  assert.equal(calls.length, 2, 'Gemini 429 should fall back to Grok');
+  assert.equal(res.rows.length, 1);
+  const r = res.rows[0];
+  assert.equal(r.source, 'email-ai');
+  assert.equal(r.starts_at, '2026-10-20T09:30:00.000Z');
+  assert.equal(r.status, 'tentative');
+  assert.equal(r.platform, 'Zoom');
+  assert.equal(r.partner_id, 'PT-013');
+});
+
+test('newsletters are not sent to the AI', async () => {
+  let called = false;
+  const extractor = { enabled: true, extract: async () => { called = true; return { meetings: [] }; } };
+  const res = await processMessage(fixtures.newsletter, ctx(extractor));
+  assert.equal(called, false);
+  assert.equal(res.skipped, 'not-meeting-like');
+});
+
+test('worthAsking heuristics', () => {
+  assert.equal(worthAsking({ subject: 'Invoice #123', text: 'Please find attached', links: [], partnerMatched: true, bulk: false }), false);
+  assert.equal(worthAsking({ subject: 'Re: proposal', text: 'Can we schedule a call tomorrow?', links: [], partnerMatched: true, bulk: false }), true);
+  assert.equal(worthAsking({ subject: 'Webinar this week', text: 'Join on zoom', links: [{}], partnerMatched: false, bulk: true }), false);
+});
+
+test('parseJsonLoose handles fenced and wrapped JSON', () => {
+  assert.deepEqual(parseJsonLoose('```json\n{"a":1}\n```'), { a: 1 });
+  assert.deepEqual(parseJsonLoose('Sure! {"meetings":[]} done'), { meetings: [] });
+});
+
+test('extractCalendar: all-day event anchored to local midnight', () => {
+  const ics = 'BEGIN:VCALENDAR\r\nMETHOD:PUBLISH\r\nBEGIN:VEVENT\r\nUID:allday-1\r\nDTSTART;VALUE=DATE:20261022\r\nDTEND;VALUE=DATE:20261023\r\nSUMMARY:Partner offsite\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
+  const { items } = extractCalendar(ics, { now: NOW, timeZone: 'Asia/Kolkata' });
+  assert.equal(items[0].allDay, true);
+  assert.equal(items[0].startsAt.toISOString(), '2026-10-21T18:30:00.000Z');
+});

@@ -1,0 +1,1138 @@
+'use strict';
+/* Partner CRM — single-page front end on Supabase (no framework, no build step). */
+
+// ---------- helpers ----------
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = n => String(n).padStart(2, '0');
+
+const localDateStr = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+function todayStr(offsetDays = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return localDateStr(d);
+}
+function addDays(dateStr, n) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return localDateStr(new Date(y, m - 1, d + n));
+}
+function parseLocalDate(s) {
+  const [y, m, d] = String(s).split('-').map(Number);
+  return y && m && d ? new Date(y, m - 1, d) : null;
+}
+function fmtDate(s) {
+  const d = s && parseLocalDate(s);
+  return d ? d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : (s || '');
+}
+const fmtLongDate = s => parseLocalDate(s).toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+const fmtTime = d => d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+function fmtAgo(iso) {
+  const min = Math.round((Date.now() - new Date(iso)) / 60000);
+  if (min < 1) return 'just now';
+  if (min < 60) return `${min} min ago`;
+  const h = Math.round(min / 60);
+  return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} days ago`;
+}
+const webUrl = v => (/^https?:\/\//i.test(v) ? v : `https://${v}`);
+const INR = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 });
+const isNum = v => v !== '' && v != null && !isNaN(v);
+const fmtMoney = n => (isNum(n) ? INR.format(n) : '');
+function fmtCompact(n) {
+  n = +n || 0;
+  const trim = x => x.toFixed(2).replace(/\.?0+$/, '');
+  if (Math.abs(n) >= 1e7) return `₹${trim(n / 1e7)} Cr`;
+  if (Math.abs(n) >= 1e5) return `₹${trim(n / 1e5)} L`;
+  return INR.format(n);
+}
+
+let toastTimer;
+function toast(msg, isError = false) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = `toast show${isError ? ' error' : ''}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = 'toast'), isError ? 6000 : 2500);
+}
+
+// ---------- backend (Supabase) ----------
+const CFG = window.CRM_CONFIG || {};
+const TABLES = ['partners', 'meetings', 'actions', 'opportunities', 'engagements'];
+
+function friendlyError(error) {
+  if (error.code === '23503') return new Error('This record is linked to other records (meetings, action items, …). Delete or re-link those first.');
+  if (error.code === '42501' || /JWT|permission/i.test(error.message)) return new Error('Not allowed. Your session may have expired; sign in again.');
+  return new Error(error.message || String(error));
+}
+
+function createSupabaseBackend({ supabaseUrl, supabaseAnonKey }) {
+  const sb = window.supabase.createClient(supabaseUrl, supabaseAnonKey);
+  const must = ({ data, error }) => { if (error) throw friendlyError(error); return data; };
+  return {
+    async session() { return (await sb.auth.getSession()).data.session; },
+    async signIn(email, password) { must(await sb.auth.signInWithPassword({ email, password })); },
+    async signOut() { await sb.auth.signOut(); },
+    async loadAll() {
+      const [lists, ...rows] = await Promise.all([
+        sb.from('lists').select('*').order('sort'),
+        ...TABLES.map(t => sb.from(t).select('*').order('id')),
+      ].map(p => p.then(must)));
+      return { lists, ...Object.fromEntries(TABLES.map((t, i) => [t, rows[i]])) };
+    },
+    async loadEvents(fromIso, toIso) {
+      return must(await sb.from('scheduled_events').select('*').gte('starts_at', fromIso).lt('starts_at', toIso).order('starts_at'));
+    },
+    async lastRun() {
+      return must(await sb.from('crawl_runs').select('*').order('started_at', { ascending: false }).limit(1))[0] || null;
+    },
+    async insert(table, row) { return must(await sb.from(table).insert(row).select().single()); },
+    async update(table, id, patch) { return must(await sb.from(table).update(patch).eq('id', id).select().single()); },
+    async remove(table, id) { must(await sb.from(table).delete().eq('id', id)); },
+    async saveLists(rows) { must(await sb.from('lists').upsert(rows)); },
+    async triggerSync() {
+      const token = (await sb.auth.getSession()).data.session?.access_token;
+      const res = await fetch('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 404) throw new Error('Sync now runs on the deployed site (Vercel function /api/sync).');
+      if (!res.ok) throw new Error(body.error || `Sync failed (${res.status})`);
+      return body;
+    },
+  };
+}
+
+const backend = CFG.mock ? window.createMockBackend() : (CFG.supabaseUrl && CFG.supabaseAnonKey ? createSupabaseBackend(CFG) : null);
+
+// ---------- state ----------
+let DB = { lists: {}, partners: [], meetings: [], actions: [], opportunities: [], engagements: [], events: [], lastRun: null };
+let eventsRange = { from: null, to: null };
+
+const partnerName = id => DB.partners.find(p => p.id === id)?.company || id || '';
+// Partners and prospects live in the same table, told apart by `kind`
+const isProspect = p => p?.kind === 'prospect';
+const orgSection = id => (isProspect(DB.partners.find(p => p.id === id)) ? 'prospects' : 'partners');
+const orgHref = id => `#/${orgSection(id)}/${encodeURIComponent(id)}`;
+const prospectTag = id => (orgSection(id) === 'prospects' ? ' <span class="badge purple">Prospect</span>' : '');
+const tableOf = ent => SCHEMA[ent].table || ent;
+function rowsOf(ent) {
+  if (ent === 'partners') return DB.partners.filter(p => !isProspect(p));
+  if (ent === 'prospects') return DB.partners.filter(isProspect);
+  return DB[ent];
+}
+const byId = (ent, id) => rowsOf(ent).find(r => r.id === id);
+const hasAgreement = v => !!v && v !== 'None';
+const isOverdue = a => a.status !== 'Done' && a.due_date && a.due_date < todayStr();
+const isOpenAction = a => a.status === 'Open' || a.status === 'In Progress';
+const isActiveOpp = o => o.stage !== 'Converted' && o.stage !== 'Dropped';
+const isActiveEng = e => e.status !== 'Completed';
+const evDate = ev => localDateStr(new Date(ev.starts_at));
+const isOrgEvent = ev => ev.partner_id && ev.status !== 'dismissed';
+const todaysOrgEvents = () => DB.events.filter(ev => isOrgEvent(ev) && ev.status !== 'cancelled' && evDate(ev) === todayStr());
+
+const TONES = {
+  Open: 'blue', 'In Progress': 'amber', Done: 'green', 'On Hold': 'gray',
+  Identified: 'gray', Exploring: 'blue', Proposal: 'purple', Negotiation: 'amber', Converted: 'green', Dropped: 'gray',
+  'On Track': 'green', 'At Risk': 'red', Delayed: 'amber', Completed: 'blue',
+  None: 'gray', NDA: 'blue', MoU: 'purple', Contract: 'green', OVERDUE: 'red',
+};
+const badge = (v, tone) => (v ? `<span class="badge ${tone || TONES[v] || ''}">${esc(v)}</span>` : '');
+
+// ---------- schema (mirrors the Excel sheets) ----------
+const ID_FIELD = { k: 'id', l: 'ID' };
+const OVERDUE_FIELD = { k: '_overdue', l: 'Overdue', t: 'computed', get: r => (isOverdue(r) ? 'OVERDUE' : '') };
+
+const SCHEMA = {
+  partners: {
+    label: 'Partners', singular: 'Partner',
+    fixed: { kind: 'partner' },
+    validate: d => (hasAgreement(d.agreement_status) ? null
+      : 'A partner needs an agreed NDA, MoU or contract. Keep the company under Prospects until it is signed.'),
+    title: r => r.company || r.id,
+    fields: [
+      { k: 'company', l: 'Company', req: true },
+      { k: 'website', l: 'Website', t: 'url' },
+      { k: 'contact', l: 'Contact Person' },
+      { k: 'designation', l: 'Designation' },
+      { k: 'phone', l: 'Phone', t: 'tel' },
+      { k: 'email', l: 'Email', t: 'email' },
+      { k: 'city', l: 'City' },
+      { k: 'partnership_type', l: 'Partnership Type', t: 'select', list: 'Partnership Type' },
+      { k: 'focus_areas', l: 'Focus Areas' },
+      { k: 'agreement_status', l: 'Agreement Status', t: 'select', list: 'Agreement', req: true },
+      { k: 'nda_signed_on', l: 'NDA Signed On', t: 'date' },
+      { k: 'partner_since', l: 'Partner Since', t: 'date' },
+      { k: 'owner', l: 'Relationship Owner' },
+      { k: 'email_domains', l: 'Other email domains', placeholder: 'e.g. bsigroup.co.in, bsi-training.com', hint: 'Used by the mail crawler to recognise this company. The website domain is used automatically.' },
+    ],
+    columns: ['id', 'company', 'website', 'focus_areas', 'contact', 'partnership_type', 'agreement_status', 'owner'],
+    defaults: () => ({ agreement_status: 'NDA' }),
+    sort: { k: 'company', dir: 1 },
+    quick: [
+      { l: 'All', fn: () => true },
+      { l: 'NDA', fn: r => r.agreement_status === 'NDA' },
+      { l: 'MoU / Contract', fn: r => r.agreement_status === 'MoU' || r.agreement_status === 'Contract' },
+      { l: 'Agreement not recorded', fn: r => !hasAgreement(r.agreement_status) },
+    ],
+  },
+  prospects: {
+    label: 'Prospects', singular: 'Prospect', table: 'partners',
+    fixed: { kind: 'prospect' },
+    title: r => r.company || r.id,
+    fields: [
+      { k: 'company', l: 'Company', req: true },
+      { k: 'website', l: 'Website', t: 'url' },
+      { k: 'prospect_stage', l: 'Stage', t: 'select', list: 'Prospect Stage' },
+      { k: 'contact', l: 'Contact Person' },
+      { k: 'designation', l: 'Designation' },
+      { k: 'phone', l: 'Phone', t: 'tel' },
+      { k: 'email', l: 'Email', t: 'email' },
+      { k: 'city', l: 'City' },
+      { k: 'partnership_type', l: 'Intended Partnership', t: 'select', list: 'Partnership Type' },
+      { k: 'focus_areas', l: 'Focus Areas' },
+      { k: 'agreement_status', l: 'Agreement Status', t: 'select', list: 'Agreement' },
+      { k: 'lead_source', l: 'How We Met', placeholder: 'e.g. referral, event, inbound email' },
+      { k: 'owner', l: 'Owner' },
+      { k: 'email_domains', l: 'Other email domains', placeholder: 'e.g. newco.in', hint: 'Used by the mail crawler to recognise this company. The website domain is used automatically.' },
+    ],
+    columns: ['id', 'company', 'website', 'prospect_stage', 'contact', 'focus_areas', 'owner'],
+    defaults: () => ({ prospect_stage: 'New lead' }),
+    sort: { k: 'company', dir: 1 },
+    quick: [
+      { l: 'Active', fn: r => r.prospect_stage !== 'Not pursuing' },
+      { l: 'NDA in progress', fn: r => /^NDA/.test(r.prospect_stage || '') },
+      { l: 'Not pursuing', fn: r => r.prospect_stage === 'Not pursuing' },
+      { l: 'All', fn: () => true },
+    ],
+  },
+  meetings: {
+    label: 'Meetings', singular: 'Meeting',
+    title: r => `${partnerName(r.partner_id)} · ${r.meeting_type || 'Meeting'}`,
+    fields: [
+      { k: 'date', l: 'Date', t: 'date', req: true },
+      { k: 'time', l: 'Time', placeholder: 'e.g. 11:00 AM' },
+      { k: 'partner_id', l: 'Partner / Prospect', t: 'partner', req: true },
+      { k: 'meeting_type', l: 'Meeting Type', t: 'select', list: 'Meeting Type' },
+      { k: 'mode', l: 'Mode', t: 'select', list: 'Mode' },
+      { k: 'owner', l: 'Meeting Owner' },
+      { k: 'our_attendees', l: 'Our Attendees' },
+      { k: 'partner_attendees', l: 'Partner Attendees' },
+      { k: 'agenda', l: 'Agenda', t: 'textarea' },
+      { k: 'discussion', l: 'Key Discussion Points', t: 'textarea' },
+      { k: 'conclusion', l: 'Conclusion / Decisions', t: 'textarea' },
+      { k: 'details_to_share', l: 'Details to Share (Summary)', t: 'textarea' },
+      { k: 'next_steps', l: 'Next Steps', t: 'textarea' },
+      { k: 'next_meeting_date', l: 'Next Meeting Date', t: 'date' },
+    ],
+    columns: ['id', 'date', 'partner_id', 'meeting_type', 'mode', 'agenda', 'next_meeting_date', 'owner'],
+    defaults: () => ({ date: todayStr() }),
+    sort: { k: 'date', dir: -1 },
+    quick: [
+      { l: 'All', fn: () => true },
+      { l: 'Follow-up scheduled', fn: r => r.next_meeting_date && r.next_meeting_date >= todayStr() },
+      { l: 'This month', fn: r => (r.date || '').slice(0, 7) === todayStr().slice(0, 7) },
+    ],
+  },
+  actions: {
+    label: 'Action Items', singular: 'Action Item',
+    title: r => r.item || r.id,
+    fields: [
+      { k: 'item', l: 'Item / Detail to Share', t: 'textarea', req: true },
+      { k: 'partner_id', l: 'Partner / Prospect', t: 'partner', req: true },
+      { k: 'meeting_id', l: 'Meeting', t: 'meeting' },
+      { k: 'category', l: 'Category', t: 'select', list: 'Category' },
+      { k: 'direction', l: 'Direction', t: 'select', list: 'Direction' },
+      { k: 'owner', l: 'Owner' },
+      { k: 'date_raised', l: 'Date Raised', t: 'date' },
+      { k: 'due_date', l: 'Due Date', t: 'date' },
+      { k: 'status', l: 'Status', t: 'select', list: 'Action Status' },
+      { k: 'completed_on', l: 'Completed On', t: 'date' },
+    ],
+    columns: ['id', 'item', 'partner_id', 'direction', 'owner', 'due_date', 'status', '_overdue'],
+    defaults: () => ({ date_raised: todayStr(), status: 'Open' }),
+    sort: { k: 'due_date', dir: 1 },
+    rowClass: r => (isOverdue(r) ? 'overdue' : ''),
+    quick: [
+      { l: 'Open / In progress', fn: isOpenAction },
+      { l: 'Overdue', fn: isOverdue },
+      { l: 'Due this week', fn: r => r.status !== 'Done' && r.due_date && r.due_date >= todayStr() && r.due_date <= todayStr(7) },
+      { l: 'Done', fn: r => r.status === 'Done' },
+      { l: 'All', fn: () => true },
+    ],
+  },
+  opportunities: {
+    label: 'Opportunities', singular: 'Opportunity',
+    title: r => r.description || r.id,
+    fields: [
+      { k: 'description', l: 'Opportunity Description', t: 'textarea', req: true },
+      { k: 'partner_id', l: 'Partner / Prospect', t: 'partner', req: true },
+      { k: 'meeting_id', l: 'Meeting', t: 'meeting' },
+      { k: 'solution_area', l: 'Solution Area', t: 'select', list: 'Solution Area' },
+      { k: 'target_client', l: 'Target Client / Sector' },
+      { k: 'value', l: 'Est. Value (₹)', t: 'money' },
+      { k: 'stage', l: 'Stage', t: 'select', list: 'Opp Stage' },
+      { k: 'our_role', l: 'Our Role' },
+      { k: 'partner_role', l: 'Partner Role' },
+      { k: 'owner', l: 'Owner' },
+      { k: 'target_date', l: 'Target Date', t: 'date' },
+      { k: 'last_updated', l: 'Last Updated', t: 'date', readonly: true },
+      { k: 'remarks', l: 'Remarks', t: 'textarea' },
+    ],
+    columns: ['id', 'description', 'partner_id', 'solution_area', 'value', 'stage', 'target_date', 'owner'],
+    defaults: () => ({ stage: 'Identified' }),
+    sort: { k: 'target_date', dir: 1 },
+    quick: [
+      { l: 'Active', fn: isActiveOpp },
+      { l: 'Converted', fn: r => r.stage === 'Converted' },
+      { l: 'Dropped', fn: r => r.stage === 'Dropped' },
+      { l: 'All', fn: () => true },
+    ],
+    totals: 'value',
+  },
+  engagements: {
+    label: 'Engagements', singular: 'Engagement',
+    title: r => r.project || r.client || r.id,
+    fields: [
+      { k: 'project', l: 'Project / Solution', req: true },
+      { k: 'client', l: 'Client', req: true },
+      { k: 'partner_id', l: 'Partner / Prospect', t: 'partner', req: true },
+      { k: 'engagement_type', l: 'Engagement Type', t: 'select', list: 'Engagement Type' },
+      { k: 'start_date', l: 'Start Date', t: 'date' },
+      { k: 'end_date', l: 'End Date', t: 'date' },
+      { k: 'contract_value', l: 'Contract Value (₹)', t: 'money' },
+      { k: 'our_share', l: 'Our Share (%)', t: 'number', suffix: '%' },
+      { k: 'partner_contact', l: 'Partner Contact' },
+      { k: 'our_lead', l: 'Our Lead' },
+      { k: 'status', l: 'Status', t: 'select', list: 'Engagement Status' },
+      { k: 'last_review', l: 'Last Review', t: 'date' },
+      { k: 'next_step', l: 'Next Step', t: 'textarea' },
+    ],
+    columns: ['id', 'project', 'client', 'partner_id', 'engagement_type', 'contract_value', 'our_share', 'status', 'end_date'],
+    defaults: () => ({ status: 'On Track' }),
+    sort: { k: 'end_date', dir: 1 },
+    quick: [
+      { l: 'Active', fn: isActiveEng },
+      { l: 'At risk / Delayed', fn: r => r.status === 'At Risk' || r.status === 'Delayed' },
+      { l: 'Completed', fn: r => r.status === 'Completed' },
+      { l: 'All', fn: () => true },
+    ],
+    totals: 'contract_value',
+  },
+};
+
+function fieldDef(ent, k) {
+  if (k === 'id') return ID_FIELD;
+  if (k === '_overdue') return OVERDUE_FIELD;
+  return SCHEMA[ent].fields.find(f => f.k === k);
+}
+const rawValue = (f, r) => (f.t === 'computed' ? f.get(r) : r[f.k]);
+
+function sortValue(f, r) {
+  const v = rawValue(f, r);
+  if (f.t === 'partner') return partnerName(v).toLowerCase();
+  if (f.t === 'money' || f.t === 'number') return isNum(v) ? +v : -Infinity;
+  return String(v ?? '').toLowerCase();
+}
+
+function displayText(f, r) {
+  const v = rawValue(f, r);
+  switch (f.t) {
+    case 'partner': return partnerName(v);
+    case 'date': return fmtDate(v);
+    case 'money': return fmtMoney(v);
+    case 'number': return isNum(v) ? `${v}${f.suffix || ''}` : '';
+    default: return v ?? '';
+  }
+}
+
+function cellHtml(f, r) {
+  const v = rawValue(f, r);
+  switch (f.t) {
+    case 'partner': return v ? `<a href="${orgHref(v)}">${esc(partnerName(v))}</a>${prospectTag(v)}` : '';
+    case 'meeting': return v ? `<a href="#/meetings/${esc(v)}">${esc(v)}</a>` : '';
+    case 'url': return v ? `<a href="${esc(webUrl(v))}" target="_blank" rel="noopener">${esc(String(v).replace(/^https?:\/\/(www\.)?/i, '').replace(/\/$/, ''))}</a>` : '';
+    case 'email': return v ? `<a href="mailto:${esc(v)}">${esc(v)}</a>` : '';
+    case 'tel': return v ? `<a href="tel:${esc(v)}">${esc(v)}</a>` : '';
+    case 'select': case 'computed': return badge(v);
+    default: return esc(displayText(f, r));
+  }
+}
+
+function cellClass(f) {
+  if (f.k === 'id') return 'id';
+  if (f.t === 'money' || f.t === 'number') return 'num';
+  if (f.t === 'textarea' || f.t === undefined || f.t === 'url') return 'wrap';
+  return 'nowrap';
+}
+
+function orgOptions(selected) {
+  const group = (label, list) => (!list.length ? '' : `<optgroup label="${label}">${[...list].sort((a, b) => a.company.localeCompare(b.company))
+    .map(p => `<option value="${esc(p.id)}" ${p.id === selected ? 'selected' : ''}>${esc(p.company)}</option>`).join('')}</optgroup>`);
+  return group('Partners', rowsOf('partners')) + group('Prospects', rowsOf('prospects'));
+}
+
+// ---------- table ----------
+const VIEW = {}; // per-entity list state: search, quick filter, partner filter, sort
+
+function tableHtml(ent, rows, { columns, sort, sortable = false, empty } = {}) {
+  const cfg = SCHEMA[ent];
+  const cols = (columns || cfg.columns).map(k => fieldDef(ent, k));
+  if (!rows.length) return `<div class="empty">${esc(empty || `No ${cfg.label.toLowerCase()} yet.`)}</div>`;
+  const head = cols.map(f => {
+    const arrow = sort && sort.k === f.k ? (sort.dir > 0 ? ' ↑' : ' ↓') : '';
+    return `<th class="${sortable ? 'sortable ' : ''}${cellClass(f) === 'num' ? 'num' : ''}" data-sort="${f.k}">${esc(f.l)}${arrow}</th>`;
+  }).join('');
+  const body = rows.map(r => `<tr data-href="#/${ent}/${esc(r.id)}" class="${cfg.rowClass ? cfg.rowClass(r) : ''}">${
+    cols.map(f => `<td class="${cellClass(f)}">${cellHtml(f, r)}</td>`).join('')
+  }</tr>`).join('');
+  return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function sortRows(ent, rows, sort) {
+  const f = fieldDef(ent, sort.k);
+  return [...rows].sort((a, b) => {
+    const x = sortValue(f, a), y = sortValue(f, b);
+    if (x === '' && y !== '') return 1; // empty values last
+    if (y === '' && x !== '') return -1;
+    return (x < y ? -1 : x > y ? 1 : 0) * sort.dir || a.id.localeCompare(b.id);
+  });
+}
+
+// ---------- views ----------
+const view = () => $('#view');
+function setTitle(t) { $('#page-title').textContent = t; document.title = `${t} · Partner CRM`; }
+
+function eventTimeLabel(ev) {
+  if (ev.all_day) return { main: 'All day', sub: '' };
+  const s = new Date(ev.starts_at), e = ev.ends_at ? new Date(ev.ends_at) : null;
+  const mins = e ? Math.round((e - s) / 60000) : null;
+  const dur = mins ? (mins >= 60 ? `${Math.floor(mins / 60)} h${mins % 60 ? ` ${mins % 60} min` : ''}` : `${mins} min`) : '';
+  return { main: fmtTime(s), sub: e ? `to ${fmtTime(e)} · ${dur}` : '' };
+}
+
+function eventState(ev) {
+  const now = Date.now(), s = new Date(ev.starts_at).getTime();
+  const e = ev.ends_at ? new Date(ev.ends_at).getTime() : s + 30 * 60000;
+  if (ev.all_day) return evDate(ev) < todayStr() ? 'past' : '';
+  if (now >= s && now <= e) return 'now';
+  if (now > e) return 'past';
+  return '';
+}
+
+function eventItemHtml(ev, { compact = false } = {}) {
+  const t = eventTimeLabel(ev);
+  const state = eventState(ev);
+  const minsAway = Math.round((new Date(ev.starts_at) - Date.now()) / 60000);
+  const soon = state === '' && !ev.all_day && minsAway >= 0 && minsAway <= 60 ? badge(`in ${minsAway} min`, 'blue') : '';
+  const statusBadge = ev.status === 'cancelled' ? badge('Cancelled', 'red')
+    : ev.status === 'tentative' ? badge('Proposed', 'amber') : '';
+  const rsvp = { 'needs-action': ['Not responded', 'amber'], accepted: ['Accepted', 'green'], tentative: ['Maybe', 'gray'], declined: ['Declined', 'red'] }[ev.rsvp];
+  const partner = ev.partner_id
+    ? `<a href="${orgHref(ev.partner_id)}">${esc(partnerName(ev.partner_id))}</a>${prospectTag(ev.partner_id)}`
+    : `<select data-assign="${esc(ev.id)}"><option value="">Link to partner / prospect…</option>${orgOptions('')}</select>
+       <button class="link-btn" data-prospect-event="${esc(ev.id)}">Add as new prospect</button>`;
+  const logged = ev.logged_meeting_id
+    ? `<a class="btn small" href="#/meetings/${esc(ev.logged_meeting_id)}">Logged · ${esc(ev.logged_meeting_id)}</a>`
+    : `<button class="btn small" data-log-event="${esc(ev.id)}">Log meeting</button>`;
+  const join = ev.meeting_link && ev.status !== 'cancelled'
+    ? `<a class="btn small ${state === 'past' ? '' : 'primary'}" href="${esc(webUrl(ev.meeting_link))}" target="_blank" rel="noopener">Join ${esc(ev.platform || 'meeting')}</a>` : '';
+  const dismiss = ev.status === 'dismissed'
+    ? `<button class="btn small" data-restore-event="${esc(ev.id)}">Restore</button>`
+    : `<button class="icon-btn" title="Not a partner/prospect meeting — hide" data-dismiss-event="${esc(ev.id)}">✕</button>`;
+
+  return `<li class="${state} ${ev.status === 'cancelled' ? 'cancelled' : ''}">
+    <div class="when"><strong>${esc(t.main)}</strong><span>${esc(compact ? '' : t.sub)}</span></div>
+    <div>
+      <div class="title">${esc(ev.title || ev.email_subject || 'Meeting')} ${state === 'now' ? badge('Now', 'green') : soon} ${statusBadge}</div>
+      <div class="sub">
+        <span>${partner}</span>
+        ${ev.platform ? `<span>${esc(ev.platform)}</span>` : ev.location ? `<span>${esc(ev.location)}</span>` : ''}
+        ${!compact && ev.organizer ? `<span>Organiser: ${esc(ev.organizer)}</span>` : ''}
+        ${rsvp ? badge(rsvp[0], rsvp[1]) : ''}
+        <span title="${esc(ev.email_subject ? `From email: ${ev.email_subject}` : '')}">${ev.source === 'invite' ? 'Calendar invite' : 'Found in email'}</span>
+      </div>
+    </div>
+    <div class="ev-actions">${join}${compact ? '' : logged}${compact ? '' : dismiss}</div>
+  </li>`;
+}
+
+// "Sync now": start the crawler, then watch crawl_runs until that run finishes
+const SYNC = { requestedAt: null, timer: null };
+const SYNC_POLL_MS = 10000, SYNC_TIMEOUT_MS = 8 * 60 * 1000;
+// A run killed by GitHub's timeout can stay "running" in crawl_runs; ignore it after 15 min
+const syncRunning = () => !!SYNC.requestedAt
+  || (DB.lastRun?.status === 'running' && Date.now() - new Date(DB.lastRun.started_at) < 15 * 60000);
+
+async function startSync() {
+  if (syncRunning()) return;
+  SYNC.requestedAt = Date.now();
+  route();
+  try {
+    await backend.triggerSync();
+    toast('Mail sync started. New meetings appear in 1–2 minutes.');
+    SYNC.timer = setInterval(pollSync, SYNC_POLL_MS);
+  } catch (err) {
+    SYNC.requestedAt = null;
+    toast(err.message, true);
+    route();
+  }
+}
+
+async function pollSync() {
+  let run = null;
+  try { run = await backend.lastRun(); } catch { /* try again next tick */ }
+  if (run) DB.lastRun = run;
+  // GitHub needs ~30 s to start the job; allow a minute of clock difference
+  const ours = run && new Date(run.started_at).getTime() >= SYNC.requestedAt - 60000;
+  const finished = ours && run.status !== 'running';
+  const timedOut = Date.now() - SYNC.requestedAt > SYNC_TIMEOUT_MS;
+  if (!finished && !timedOut) {
+    if ($('#sync-note')) $('#sync-note').outerHTML = syncNoteHtml();
+    return;
+  }
+  clearInterval(SYNC.timer);
+  SYNC.requestedAt = null;
+  if (finished) {
+    await loadEvents(eventsRange.from || todayStr(-7), eventsRange.to || todayStr(60));
+    toast(run.status === 'error' ? `Mail sync failed: ${run.error || 'see GitHub Actions log'}`
+      : `Mail sync done: ${run.emails_scanned} new email${run.emails_scanned === 1 ? '' : 's'} checked, ${run.events_upserted} meeting${run.events_upserted === 1 ? '' : 's'} updated.`, run.status === 'error');
+  } else {
+    toast('Sync is taking longer than usual. Check the GitHub Actions log.', true);
+  }
+  route();
+}
+
+function syncNoteHtml() {
+  const r = DB.lastRun;
+  if (syncRunning()) return `<span class="sync-note" id="sync-note">Syncing mail…${SYNC.requestedAt ? ` (started ${esc(fmtAgo(new Date(SYNC.requestedAt).toISOString()))})` : ''}</span>`;
+  if (!r) return '<span class="sync-note" id="sync-note">Mail not synced yet. Press Sync now.</span>';
+  if (r.status === 'error') return `<span class="sync-note warn" id="sync-note" title="${esc(r.error)}">Last mail sync failed ${esc(fmtAgo(r.started_at))}.</span>`;
+  return `<span class="sync-note" id="sync-note">Mail last synced ${esc(fmtAgo(r.finished_at || r.started_at))}</span>`;
+}
+
+function renderDashboard() {
+  setTitle('Dashboard');
+  const acts = DB.actions, opps = DB.opportunities, engs = DB.engagements;
+  const overdue = acts.filter(isOverdue);
+  const activeOpps = opps.filter(isActiveOpp);
+  const pipeline = activeOpps.reduce((s, o) => s + (+o.value || 0), 0);
+  const risky = engs.filter(e => e.status === 'At Risk' || e.status === 'Delayed');
+  const engValue = engs.reduce((s, e) => s + (+e.contract_value || 0), 0);
+  const today = todaysOrgEvents();
+
+  const kpi = (label, value, href, alert = false) =>
+    `<a class="kpi${alert ? ' alert' : ''}" href="${href}"><div class="label">${label}</div><div class="value">${value}</div></a>`;
+
+  const attention = acts
+    .filter(a => a.status !== 'Done' && a.due_date && a.due_date <= todayStr(7))
+    .sort((a, b) => a.due_date.localeCompare(b.due_date));
+
+  const bars = (listName, rows, key, valueKey) => {
+    const stats = (DB.lists[listName] || []).map(s => {
+      const hit = rows.filter(r => r[key] === s);
+      return { s, n: hit.length, v: hit.reduce((t, r) => t + (+r[valueKey] || 0), 0) };
+    });
+    const max = Math.max(1, ...stats.map(x => x.v || x.n));
+    return `<div class="bars">${stats.map(x => `
+      <div class="bar-row"><span>${badge(x.s)}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${((x.v || x.n) / max) * 100}%"></div></div>
+        <span class="num">${x.n} · ${fmtCompact(x.v)}</span></div>`).join('')}</div>`;
+  };
+
+  const recent = sortRows('meetings', DB.meetings, { k: 'date', dir: -1 }).slice(0, 5);
+
+  view().innerHTML = `
+    <div class="kpis">
+      ${kpi('Meetings today', today.length, '#/schedule')}
+      ${kpi('Open action items', acts.filter(isOpenAction).length, '#/actions?q=0')}
+      ${kpi('Overdue actions', overdue.length, '#/actions?q=1', overdue.length > 0)}
+      ${kpi('Active opportunities', activeOpps.length, '#/opportunities?q=0')}
+      ${kpi('Open pipeline', fmtCompact(pipeline), '#/opportunities?q=0')}
+      ${kpi('Active engagements', engs.filter(isActiveEng).length, '#/engagements?q=0')}
+      ${kpi('At risk / delayed', risky.length, '#/engagements?q=1', risky.length > 0)}
+      ${kpi('Engagement value', fmtCompact(engValue), '#/engagements?q=3')}
+      ${kpi('Partners (NDA)', rowsOf('partners').length, '#/partners')}
+      ${kpi('Active prospects', rowsOf('prospects').filter(p => p.prospect_stage !== 'Not pursuing').length, '#/prospects')}
+    </div>
+    <div class="grid-2">
+      <div class="stack">
+        <div class="card">
+          <div class="card-head"><h3>Today’s meetings <span class="sub">${esc(fmtLongDate(todayStr()))}</span></h3><a href="#/schedule">Full schedule</a></div>
+          ${today.length ? `<ul class="agenda mini-agenda">${today.sort((a, b) => a.starts_at.localeCompare(b.starts_at)).map(ev => eventItemHtml(ev, { compact: true })).join('')}</ul>`
+            : '<div class="empty">No partner or prospect meetings today.</div>'}
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Action items needing attention <span class="sub">overdue or due within 7 days</span></h3><a href="#/actions?q=0">View all</a></div>
+          ${tableHtml('actions', attention, { columns: ['id', 'item', 'partner_id', 'owner', 'due_date', 'status'], empty: 'Nothing overdue or due this week.' })}
+        </div>
+      </div>
+      <div class="stack">
+        <div class="card">
+          <div class="card-head"><h3>Recent meetings</h3><a href="#/meetings">View all</a></div>
+          ${tableHtml('meetings', recent, { columns: ['id', 'date', 'partner_id', 'meeting_type', 'conclusion'] })}
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Pipeline by stage</h3><a href="#/opportunities">Opportunities</a></div>
+          <div class="card-body">${bars('Opp Stage', opps, 'stage', 'value')}</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Engagements by status</h3><a href="#/engagements">Engagements</a></div>
+          <div class="card-body">${bars('Engagement Status', engs, 'status', 'contract_value')}</div>
+        </div>
+      </div>
+    </div>`;
+}
+
+const SCHED = { mode: 'partner' }; // partner | all | dismissed
+
+async function renderSchedule(params) {
+  setTitle('Schedule');
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(params.get('d') || '') ? params.get('d') : todayStr();
+  await ensureEvents(day, addDays(day, 8));
+
+  const modeFilter = {
+    partner: ev => isOrgEvent(ev),
+    all: ev => ev.status !== 'dismissed',
+    dismissed: ev => ev.status === 'dismissed',
+  };
+  const visible = DB.events.filter(modeFilter[SCHED.mode]);
+  const sortEv = list => list.sort((a, b) => (b.all_day - a.all_day) || a.starts_at.localeCompare(b.starts_at));
+  const dayEvents = sortEv(visible.filter(ev => evDate(ev) === day));
+  const counts = Object.fromEntries(Object.entries(modeFilter).map(([k, fn]) => [k, DB.events.filter(ev => fn(ev) && evDate(ev) === day).length]));
+
+  const upcoming = [];
+  for (let i = 1; i <= 7; i++) {
+    const d = addDays(day, i);
+    const evs = sortEv(visible.filter(ev => evDate(ev) === d));
+    if (evs.length) upcoming.push(`<div class="day-group">${esc(fmtLongDate(d))}</div><ul class="agenda mini-agenda">${evs.map(ev => eventItemHtml(ev, { compact: true })).join('')}</ul>`);
+  }
+
+  const modeLabel = { partner: 'Partners & prospects', all: 'All detected', dismissed: 'Hidden' };
+  view().innerHTML = `
+    <div class="toolbar">
+      <div class="day-nav">
+        <span class="day-title">${esc(fmtLongDate(day))}</span>
+        <a class="btn small" href="#/schedule?d=${addDays(day, -1)}" aria-label="Previous day">‹ Prev</a>
+        <a class="btn small" href="#/schedule">Today</a>
+        <a class="btn small" href="#/schedule?d=${addDays(day, 1)}" aria-label="Next day">Next ›</a>
+        <input type="date" id="sched-date" value="${day}">
+      </div>
+      <span class="spacer"></span>
+      ${syncNoteHtml()}
+      <button class="btn small" id="sync-btn" ${syncRunning() ? 'disabled' : ''} title="Read new emails from the mailbox and update the schedule">${syncRunning() ? 'Syncing…' : 'Sync now'}</button>
+    </div>
+    <div class="toolbar">
+      <div class="seg">${Object.keys(modeLabel).map(m =>
+        `<button data-mode="${m}" class="${SCHED.mode === m ? 'active' : ''}">${modeLabel[m]}<span class="n">${counts[m]}</span></button>`).join('')}</div>
+    </div>
+    <div class="stack">
+      <div class="card">
+        ${dayEvents.length ? `<ul class="agenda">${dayEvents.map(ev => eventItemHtml(ev)).join('')}</ul>`
+          : `<div class="empty">No ${SCHED.mode === 'partner' ? 'partner or prospect meetings' : 'meetings'} on this day.${
+              SCHED.mode === 'partner' && counts.all ? ` ${counts.all} other meeting${counts.all > 1 ? 's were' : ' was'} found in your mail — see “All detected”.` : ''}</div>`}
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Next 7 days</h3></div>
+        ${upcoming.length ? upcoming.join('') : '<div class="empty">Nothing scheduled in the following week.</div>'}
+      </div>
+    </div>`;
+
+  $('#sync-btn').onclick = startSync;
+  $('#sched-date').onchange = e => e.target.value && (location.hash = `#/schedule?d=${e.target.value}`);
+  $$('[data-mode]').forEach(b => b.onclick = () => { SCHED.mode = b.dataset.mode; route(); });
+}
+
+async function ensureEvents(from, to) {
+  if (eventsRange.from && from >= eventsRange.from && to <= eventsRange.to) return;
+  const f = from < (eventsRange.from || from) ? from : (eventsRange.from || from);
+  const t = to > (eventsRange.to || to) ? to : (eventsRange.to || to);
+  await loadEvents(f, t);
+}
+
+async function loadEvents(from, to) {
+  const fromIso = parseLocalDate(from).toISOString(), toIso = parseLocalDate(to).toISOString();
+  try {
+    DB.events = await backend.loadEvents(fromIso, toIso);
+    DB.lastRun = await backend.lastRun();
+    eventsRange = { from, to };
+  } catch (err) { toast(err.message, true); }
+}
+
+async function updateEvent(id, patch) {
+  try {
+    const saved = await backend.update('scheduled_events', id, patch);
+    DB.events = DB.events.map(e => (e.id === id ? saved : e));
+    route();
+  } catch (err) { toast(err.message, true); }
+}
+
+const FREE_MAIL = /^(gmail|googlemail|yahoo|ymail|outlook|hotmail|live|msn|icloud|me|aol|rediffmail|proton|protonmail|zoho|gmx)\./i;
+
+// Unknown company in a meeting invite -> new prospect, prefilled from the organiser's address
+function addProspectFromEvent(ev) {
+  const raw = ev.organizer || ev.email_from || '';
+  const email = (raw.match(/[\w.%+-]+@[\w.-]+\.[a-z]{2,}/i) || [''])[0].toLowerCase();
+  const name = raw.replace(/<[^>]*>/, '').replace(/["']/g, '').trim();
+  const domain = email.split('@')[1] || '';
+  const company = domain && !FREE_MAIL.test(domain)
+    ? domain.split('.')[0].replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : '';
+  openForm('prospects', null, {
+    company,
+    website: company ? domain : '',
+    contact: name && name !== email ? name : '',
+    email,
+    prospect_stage: 'In discussion',
+    lead_source: 'Meeting invite / email',
+  }, saved => updateEvent(ev.id, { partner_id: saved.id, partner_locked: true }));
+}
+
+function logMeetingFromEvent(ev) {
+  const s = new Date(ev.starts_at);
+  openForm('meetings', null, {
+    date: evDate(ev),
+    time: ev.all_day ? '' : fmtTime(s),
+    partner_id: ev.partner_id || '',
+    mode: ev.meeting_link ? 'Online' : '',
+    agenda: ev.title || ev.email_subject || '',
+    partner_attendees: ev.attendees || '',
+  }, saved => updateEvent(ev.id, { logged_meeting_id: saved.id, ...(ev.partner_id ? {} : { partner_id: saved.partner_id, partner_locked: true }) }));
+}
+
+function renderList(ent, params) {
+  const cfg = SCHEMA[ent];
+  setTitle(cfg.label);
+  const st = VIEW[ent] ||= { q: '', quick: 0, partner: '', sort: { ...cfg.sort } };
+  if (params.has('q')) st.quick = +params.get('q') || 0;
+  if (params.has('partner')) st.partner = params.get('partner');
+
+  const draw = () => {
+    let rows = rowsOf(ent);
+    const quick = cfg.quick?.[st.quick];
+    if (quick) rows = rows.filter(quick.fn);
+    if (st.partner && !cfg.fixed) rows = rows.filter(r => r.partner_id === st.partner);
+    if (st.q) {
+      const q = st.q.toLowerCase();
+      rows = rows.filter(r => [ID_FIELD, ...cfg.fields].some(f => String(displayText(f, r)).toLowerCase().includes(q)));
+    }
+    rows = sortRows(ent, rows, st.sort);
+    const totalHtml = cfg.totals ? `<span>Total <strong>${fmtMoney(rows.reduce((s, r) => s + (+r[cfg.totals] || 0), 0))}</strong></span>` : '<span></span>';
+    $('#list-card').innerHTML = tableHtml(ent, rows, { sort: st.sort, sortable: true }) +
+      `<div class="table-foot"><span>${rows.length} of ${rowsOf(ent).length} ${cfg.label.toLowerCase()}</span>${totalHtml}</div>`;
+    $$('#list-card th.sortable').forEach(th => th.onclick = () => {
+      const k = th.dataset.sort;
+      st.sort = st.sort.k === k ? { k, dir: -st.sort.dir } : { k, dir: 1 };
+      draw();
+    });
+    $$('.seg button', view()).forEach((c, i) => c.classList.toggle('active', i === st.quick));
+  };
+
+  const partnerOpts = cfg.fixed ? '' : `
+    <select id="f-partner"><option value="">All partners &amp; prospects</option>${orgOptions(st.partner)}</select>`;
+
+  view().innerHTML = `
+    <div class="toolbar">
+      <input type="search" id="f-search" placeholder="Search ${cfg.label.toLowerCase()}…" value="${esc(st.q)}">
+      ${partnerOpts}
+      ${cfg.quick ? `<div class="seg">${cfg.quick.map((q, i) =>
+        `<button data-i="${i}">${esc(q.l)}<span class="n">${rowsOf(ent).filter(q.fn).length}</span></button>`).join('')}</div>` : ''}
+      <span class="spacer"></span>
+      <button class="btn" id="export-btn">Export CSV</button>
+      <button class="btn primary" id="new-btn">New ${cfg.singular.toLowerCase()}</button>
+    </div>
+    <div class="card" id="list-card"></div>`;
+
+  $('#f-search').oninput = e => { st.q = e.target.value; draw(); };
+  if ($('#f-partner')) $('#f-partner').onchange = e => { st.partner = e.target.value; draw(); };
+  $$('.seg button', view()).forEach(c => c.onclick = () => { st.quick = +c.dataset.i; draw(); });
+  $('#new-btn').onclick = () => openForm(ent, null, st.partner ? { partner_id: st.partner } : {});
+  $('#export-btn').onclick = () => exportCsv(ent);
+  draw();
+}
+
+function relatedCard(ent, rows, columns, prefill, extraTitle = '') {
+  const cfg = SCHEMA[ent];
+  return `
+    <div class="card">
+      <div class="card-head">
+        <h3>${cfg.label} <span class="sub">${rows.length}${extraTitle}</span></h3>
+        <button class="btn small" data-add="${ent}" data-prefill="${esc(JSON.stringify(prefill))}">Add</button>
+      </div>
+      ${tableHtml(ent, sortRows(ent, rows, cfg.sort), { columns })}
+    </div>`;
+}
+
+function renderDetail(ent, id) {
+  const cfg = SCHEMA[ent];
+  const r = byId(ent, id);
+  if (!r && tableOf(ent) === 'partners' && DB.partners.some(p => p.id === id)) {
+    location.replace(orgHref(id)); // opened under the wrong section (e.g. after conversion)
+    return;
+  }
+  if (!r) {
+    setTitle('Not found');
+    view().innerHTML = `<div class="card empty">${esc(id)} was not found. <a href="#/${ent}">Back to ${cfg.label}</a></div>`;
+    return;
+  }
+  setTitle(`${cfg.singular} ${r.id}`);
+
+  const statusField = cfg.fields.find(f => f.t === 'select' && /status|stage/i.test(f.l));
+  const fieldsHtml = cfg.fields.map(f =>
+    `<div class="${f.t === 'textarea' ? 'full' : ''}"><div class="f-label">${esc(f.l)}</div><div class="f-value">${cellHtml(f, r)}</div></div>`).join('');
+
+  let extra = '';
+  if (ent === 'engagements' && isNum(r.contract_value) && isNum(r.our_share)) {
+    extra = `<div><div class="f-label">Our Share Value</div><div class="f-value">${fmtMoney(r.contract_value * r.our_share / 100)}</div></div>`;
+  }
+
+  let related = '';
+  if (tableOf(ent) === 'partners') {
+    const p = { partner_id: r.id };
+    const of = e => DB[e].filter(x => x.partner_id === r.id);
+    const pipeline = of('opportunities').filter(isActiveOpp).reduce((s, o) => s + (+o.value || 0), 0);
+    const upcoming = DB.events.filter(ev => ev.partner_id === r.id && ev.status !== 'dismissed' && ev.starts_at >= new Date(Date.now() - 3600e3).toISOString())
+      .sort((a, b) => a.starts_at.localeCompare(b.starts_at));
+    related = `
+      <div class="card">
+        <div class="card-head"><h3>Upcoming from mail <span class="sub">${upcoming.length}</span></h3><a href="#/schedule">Schedule</a></div>
+        ${upcoming.length ? `<ul class="agenda mini-agenda">${upcoming.map(ev => eventItemHtml(ev, { compact: true }).replace('<strong>', `<strong>${esc(fmtDate(evDate(ev)))} · `)).join('')}</ul>`
+          : '<div class="empty">No upcoming meetings found in mail.</div>'}
+      </div>
+      ${relatedCard('meetings', of('meetings'), ['id', 'date', 'meeting_type', 'mode', 'agenda', 'next_meeting_date'], p)}
+      ${relatedCard('actions', of('actions'), ['id', 'item', 'direction', 'owner', 'due_date', 'status', '_overdue'], p,
+        ` · ${of('actions').filter(isOpenAction).length} open`)}
+      ${relatedCard('opportunities', of('opportunities'), ['id', 'description', 'solution_area', 'value', 'stage', 'target_date'], p,
+        ` · ${fmtCompact(pipeline)} active pipeline`)}
+      ${relatedCard('engagements', of('engagements'), ['id', 'project', 'client', 'contract_value', 'status', 'end_date'], p)}`;
+  } else if (ent === 'meetings') {
+    const p = { partner_id: r.partner_id, meeting_id: r.id };
+    related = `
+      ${relatedCard('actions', DB.actions.filter(x => x.meeting_id === r.id), ['id', 'item', 'direction', 'owner', 'due_date', 'status', '_overdue'], p)}
+      ${relatedCard('opportunities', DB.opportunities.filter(x => x.meeting_id === r.id), ['id', 'description', 'solution_area', 'value', 'stage'], p)}`;
+  }
+
+  view().innerHTML = `
+    <div class="detail-head">
+      <div>
+        <div class="crumb"><a href="#/${ent}">${cfg.label}</a> / ${esc(r.id)}</div>
+        <h2>${esc(cfg.title(r))}</h2>
+        <div class="meta">
+          ${statusField ? badge(r[statusField.k]) : ''}
+          ${ent === 'actions' && isOverdue(r) ? badge('OVERDUE') : ''}
+          ${ent === 'prospects' ? badge('Prospect', 'purple') : ''}
+          ${r.partner_id ? `<a href="${orgHref(r.partner_id)}">${esc(partnerName(r.partner_id))}</a>${prospectTag(r.partner_id)}` : ''}
+          ${r.meeting_id ? `<span>from <a href="#/meetings/${esc(r.meeting_id)}">${esc(r.meeting_id)}</a></span>` : ''}
+        </div>
+      </div>
+      <div class="detail-actions">
+        ${ent === 'actions' && r.status !== 'Done' ? '<button class="btn" id="done-btn">Mark done</button>' : ''}
+        ${ent === 'prospects' ? '<button class="btn primary" id="convert-btn">NDA signed: make partner</button>' : ''}
+        ${ent === 'partners' ? '<button class="btn" id="demote-btn">Move to prospects</button>' : ''}
+        <button class="btn" id="edit-btn">Edit</button>
+        <button class="btn danger" id="del-btn">Delete</button>
+      </div>
+    </div>
+    <div class="stack">
+      <div class="card"><div class="card-body"><div class="fields">${fieldsHtml}${extra}</div></div></div>
+      ${related}
+    </div>`;
+
+  $('#edit-btn').onclick = () => openForm(ent, r);
+  $('#del-btn').onclick = () => removeRecord(ent, r);
+  if ($('#convert-btn')) $('#convert-btn').onclick = () => openForm('partners', r, {
+    agreement_status: hasAgreement(r.agreement_status) ? r.agreement_status : 'NDA',
+    nda_signed_on: r.nda_signed_on || todayStr(),
+    partner_since: r.partner_since || todayStr(),
+  }, null, `Make ${r.company} a partner`);
+  if ($('#demote-btn')) $('#demote-btn').onclick = async () => {
+    if (!confirm(`Move ${r.company} back to Prospects? Its meetings, actions and history stay linked.`)) return;
+    await saveRecord('prospects', r.id, { prospect_stage: r.prospect_stage || 'In discussion' });
+  };
+  if ($('#done-btn')) $('#done-btn').onclick = () => saveRecord('actions', r.id, { status: 'Done', completed_on: r.completed_on || todayStr() });
+}
+
+function renderSettings() {
+  setTitle('Lists & Data');
+  const names = Object.keys(DB.lists);
+  view().innerHTML = `
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><h3>Dropdown lists</h3><button class="btn primary" id="save-lists">Save lists</button></div>
+        <div class="card-body">
+          <p class="hint">One value per line. These feed the dropdowns across the CRM (the “Lists” sheet of the Excel tracker).</p>
+          <div class="lists-grid">${names.map(n => `
+            <label>${esc(n)}<textarea data-list="${esc(n)}">${esc((DB.lists[n] || []).join('\n'))}</textarea></label>`).join('')}
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Export</h3></div>
+        <div class="card-body">
+          <p class="hint">CSV files open directly in Excel. Supabase also keeps automatic database backups.</p>
+          <div class="data-actions">
+            ${Object.keys(SCHEMA).map(e => `<button class="btn" data-export="${e}">${SCHEMA[e].label} CSV</button>`).join('')}
+            <button class="btn primary" id="backup-btn">Download all (JSON)</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  $('#save-lists').onclick = async () => {
+    const rows = $$('[data-list]').map((t, i) => ({ name: t.dataset.list, items: t.value.split('\n').map(s => s.trim()).filter(Boolean), sort: i }));
+    try {
+      await backend.saveLists(rows);
+      rows.forEach(r => (DB.lists[r.name] = r.items));
+      toast('Lists saved');
+    } catch (e) { toast(e.message, true); }
+  };
+  $$('[data-export]').forEach(b => b.onclick = () => exportCsv(b.dataset.export));
+  $('#backup-btn').onclick = () => {
+    const { events, lastRun, ...data } = DB;
+    download(`partner-crm-${todayStr()}.json`, JSON.stringify(data, null, 2), 'application/json');
+  };
+}
+
+// ---------- form ----------
+function fieldInput(f, value) {
+  const v = value ?? '';
+  const name = `name="${f.k}" id="in-${f.k}" ${f.req ? 'required' : ''} ${f.readonly ? 'readonly disabled' : ''}`;
+  const ph = f.placeholder ? `placeholder="${esc(f.placeholder)}"` : '';
+  switch (f.t) {
+    case 'textarea': return `<textarea ${name} rows="3">${esc(v)}</textarea>`;
+    case 'date': return `<input type="date" ${name} value="${esc(v)}">`;
+    case 'money': case 'number': return `<input type="number" step="any" min="0" ${name} value="${esc(v)}">`;
+    case 'email': return `<input type="email" ${name} value="${esc(v)}">`;
+    case 'tel': return `<input type="tel" ${name} value="${esc(v)}">`;
+    case 'url': return `<input type="text" inputmode="url" ${name} value="${esc(v)}" placeholder="e.g. www.example.com">`;
+    case 'select': {
+      const opts = [...(DB.lists[f.list] || [])];
+      if (v && !opts.includes(v)) opts.push(v);
+      return `<select ${name}><option value=""></option>${opts.map(o => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+    }
+    case 'partner': return `<select ${name}><option value="">Select partner or prospect…</option>${orgOptions(v)}</select>`;
+    case 'meeting': {
+      const ms = sortRows('meetings', DB.meetings, { k: 'date', dir: -1 });
+      return `<select ${name}><option value="">None</option>${ms.map(m =>
+        `<option value="${esc(m.id)}" data-partner="${esc(m.partner_id)}" ${m.id === v ? 'selected' : ''}>${esc(`${m.id} · ${fmtDate(m.date)} · ${partnerName(m.partner_id)}`)}</option>`).join('')}</select>`;
+    }
+    default: return `<input type="text" ${name} value="${esc(v)}" ${ph}>`;
+  }
+}
+
+let formCtx = null;
+
+function openForm(ent, rec = null, prefill = {}, afterSave = null, title = null) {
+  const cfg = SCHEMA[ent];
+  if (cfg.fields.some(f => f.t === 'partner' && f.req) && !DB.partners.length) {
+    toast('Add a partner first.', true);
+    return;
+  }
+  const values = rec ? { ...rec, ...prefill } : { ...cfg.defaults(), ...prefill };
+  formCtx = { ent, id: rec?.id || null, afterSave };
+  $('#modal-title').textContent = title || (rec ? `Edit ${cfg.singular} ${rec.id}` : `New ${cfg.singular}`);
+  $('#modal-body').innerHTML = cfg.fields.map(f => `
+    <label class="${f.t === 'textarea' || f.hint ? 'full' : ''}" for="in-${f.k}">
+      <span>${esc(f.l)}${f.req ? ' <span class="req">*</span>' : ''}</span>
+      ${fieldInput(f, values[f.k])}
+      ${f.hint ? `<span class="hint" style="text-transform:none;letter-spacing:0;margin:0">${esc(f.hint)}</span>` : ''}
+    </label>`).join('');
+
+  // Picking a meeting fills in its partner
+  const mSel = $('#in-meeting_id'), pSel = $('#in-partner_id');
+  if (mSel && pSel) mSel.onchange = () => {
+    const pid = mSel.selectedOptions[0]?.dataset.partner;
+    if (pid) pSel.value = pid;
+  };
+  // Marking an action Done stamps the completion date
+  const status = $('#in-status'), done = $('#in-completed_on');
+  if (ent === 'actions' && status && done) status.onchange = () => {
+    if (status.value === 'Done' && !done.value) done.value = todayStr();
+  };
+
+  $('#modal').showModal();
+  $('#modal-body').querySelector('input:not([disabled]), select, textarea')?.focus();
+}
+
+$('#modal-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  if (!formCtx) return;
+  const { ent, id, afterSave } = formCtx;
+  const cfg = SCHEMA[ent];
+  const data = {};
+  let firstInvalid = null;
+  for (const f of cfg.fields) {
+    if (f.readonly) continue;
+    const el = $(`#in-${f.k}`);
+    let v = el.value.trim();
+    el.classList.remove('invalid');
+    if (f.req && !v) { el.classList.add('invalid'); firstInvalid ||= el; }
+    if ((f.t === 'money' || f.t === 'number') && v !== '') v = Number(v);
+    data[f.k] = v === '' ? null : v;
+  }
+  if (firstInvalid) { firstInvalid.focus(); toast('Please fill the required fields.', true); return; }
+  const problem = cfg.validate?.(data);
+  if (problem) { toast(problem, true); return; }
+  if (ent === 'opportunities') data.last_updated = todayStr();
+  if (ent === 'actions' && data.status === 'Done' && !data.completed_on) data.completed_on = todayStr();
+  $('#modal-save').disabled = true;
+  const saved = await saveRecord(ent, id, data);
+  $('#modal-save').disabled = false;
+  if (saved) {
+    $('#modal').close();
+    if (afterSave) afterSave(saved);
+    else if (!id) location.hash = `#/${ent}/${saved.id}`;
+  }
+});
+
+$$('#modal [data-close]').forEach(b => b.onclick = () => $('#modal').close());
+
+async function saveRecord(ent, id, data) {
+  try {
+    const table = tableOf(ent);
+    data = { ...data, ...(SCHEMA[ent].fixed || {}) };
+    const saved = id ? await backend.update(table, id, data) : await backend.insert(table, data);
+    const list = DB[table];
+    const i = list.findIndex(r => r.id === saved.id);
+    if (i >= 0) list[i] = saved; else list.push(saved);
+    toast(`${SCHEMA[ent].singular} ${saved.id} saved`);
+    route();
+    return saved;
+  } catch (err) {
+    toast(err.message, true);
+    return null;
+  }
+}
+
+async function removeRecord(ent, r) {
+  if (!confirm(`Delete ${SCHEMA[ent].singular.toLowerCase()} ${r.id}? This cannot be undone.`)) return;
+  try {
+    const table = tableOf(ent);
+    await backend.remove(table, r.id);
+    DB[table] = DB[table].filter(x => x.id !== r.id);
+    toast(`${r.id} deleted`);
+    location.hash = `#/${ent}`;
+  } catch (err) { toast(err.message, true); }
+}
+
+// ---------- export ----------
+function download(filename, content, type) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: filename });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportCsv(ent) {
+  const cfg = SCHEMA[ent];
+  const cols = [ID_FIELD, ...cfg.fields, ...(ent === 'actions' ? [OVERDUE_FIELD] : [])];
+  const q = v => {
+    const s = String(v ?? '');
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const value = (f, r) => (f.t === 'partner' ? partnerName(rawValue(f, r)) : rawValue(f, r));
+  const lines = [cols.map(f => q(f.l)).join(','), ...rowsOf(ent).map(r => cols.map(f => q(value(f, r))).join(','))];
+  download(`${cfg.label.replace(/\s+/g, '_')}_${todayStr()}.csv`, '﻿' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+}
+
+// ---------- router ----------
+async function route() {
+  const [path, query = ''] = location.hash.replace(/^#\/?/, '').split('?');
+  const [section = 'dashboard', id] = path.split('/').map(decodeURIComponent);
+  const params = new URLSearchParams(query);
+  $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === (section || 'dashboard')));
+  $('#sidebar').classList.remove('open');
+
+  const overdue = DB.actions.filter(isOverdue).length;
+  $('#nav-overdue').hidden = !overdue;
+  $('#nav-overdue').textContent = overdue;
+  const today = todaysOrgEvents().length;
+  $('#nav-today').hidden = !today;
+  $('#nav-today').textContent = today;
+
+  if (SCHEMA[section]) id ? renderDetail(section, id) : renderList(section, params);
+  else if (section === 'schedule') await renderSchedule(params);
+  else if (section === 'settings') renderSettings();
+  else renderDashboard();
+}
+
+// Row clicks, "Add" buttons and schedule actions (delegated)
+document.addEventListener('click', e => {
+  const t = e.target;
+  if (t.closest('a, button, input, select, textarea')) {
+    const add = t.closest('[data-add]');
+    if (add) openForm(add.dataset.add, null, JSON.parse(add.dataset.prefill || '{}'));
+    const quick = t.closest('[data-quick]');
+    if (quick) openForm(quick.dataset.quick);
+    const logEv = t.closest('[data-log-event]');
+    if (logEv) logMeetingFromEvent(DB.events.find(ev => ev.id === logEv.dataset.logEvent));
+    const dismiss = t.closest('[data-dismiss-event]');
+    if (dismiss) updateEvent(dismiss.dataset.dismissEvent, { status: 'dismissed' });
+    const newProspect = t.closest('[data-prospect-event]');
+    if (newProspect) addProspectFromEvent(DB.events.find(ev => ev.id === newProspect.dataset.prospectEvent));
+    const restore = t.closest('[data-restore-event]');
+    if (restore) updateEvent(restore.dataset.restoreEvent, { status: 'confirmed' });
+    return;
+  }
+  const row = t.closest('tr[data-href]');
+  if (row) location.hash = row.dataset.href;
+});
+document.addEventListener('change', e => {
+  const sel = e.target.closest('[data-assign]');
+  if (sel && sel.value) updateEvent(sel.dataset.assign, { partner_id: sel.value, partner_locked: true });
+});
+
+$('#menu-btn').onclick = () => $('#sidebar').classList.toggle('open');
+window.addEventListener('hashchange', () => { route(); window.scrollTo(0, 0); });
+
+// ---------- auth + boot ----------
+function showLogin(message) {
+  $('#shell').hidden = true;
+  $('#login').hidden = false;
+  $('#login-error').hidden = !message;
+  $('#login-error').textContent = message || '';
+  $('#login-email').focus();
+}
+
+$('#login-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const btn = e.target.querySelector('button');
+  btn.disabled = true;
+  try {
+    await backend.signIn($('#login-email').value.trim(), $('#login-password').value);
+    $('#login-password').value = '';
+    await boot();
+  } catch (err) {
+    showLogin(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#signout-btn').onclick = async () => { await backend.signOut(); showLogin(); };
+
+async function boot() {
+  if (!backend) {
+    document.body.innerHTML = '<div class="login"><div class="login-card"><div class="brand"><span class="logo">P</span><span>Partner CRM</span></div><p class="login-sub">Not configured: set SUPABASE_URL and SUPABASE_ANON_KEY (see SETUP.md).</p></div></div>';
+    return;
+  }
+  const session = await backend.session();
+  if (!session) return showLogin();
+  $('#user-email').textContent = session.user?.email || '';
+  try {
+    const data = await backend.loadAll();
+    DB = { ...DB, ...data, lists: Object.fromEntries(data.lists.map(l => [l.name, l.items])) };
+    await loadEvents(todayStr(-7), todayStr(60));
+  } catch (err) {
+    return showLogin(err.message);
+  }
+  $('#login').hidden = true;
+  $('#shell').hidden = false;
+  await route();
+}
+
+// Refresh the mail schedule every 5 minutes while the tab is open
+setInterval(async () => {
+  if ($('#shell').hidden || document.hidden || $('#modal').open) return;
+  await loadEvents(eventsRange.from || todayStr(-7), eventsRange.to || todayStr(60));
+  const section = location.hash.replace(/^#\/?/, '').split(/[/?]/)[0] || 'dashboard';
+  if (section === 'schedule' || section === 'dashboard') route();
+}, 5 * 60 * 1000);
+
+boot();
