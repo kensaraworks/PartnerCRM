@@ -4,7 +4,7 @@ A CRM built from `Partner_Meet_Tracker.xlsx`. It covers Partners, Meetings, Acti
 
 | Part | Where it runs | Folder |
 |---|---|---|
-| Web app (static HTML/JS, team sign-in) | Vercel, deployed by GitHub Actions on every push | `public/`, `api/` |
+| Web app (static HTML/JS, team sign-in) | Vercel (Git integration; CI tests on GitHub Actions) | `public/`, `api/` |
 | Database + logins | Supabase (migrations can be applied from GitHub Actions) | `supabase/` |
 | Mail crawler (IMAP → invites + Gemini/Grok → schedule) | GitHub Actions, on demand (**Sync now** button) | `crawler/`, `.github/workflows/` |
 

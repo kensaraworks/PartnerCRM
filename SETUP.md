@@ -35,24 +35,18 @@ Setup takes about 20 minutes, in this order. You need accounts on Supabase, Verc
 
 The crawler runs **only when started manually**: from the CRM's **Sync now** button, or **Run workflow** on this Actions page. There is no automatic schedule. Each sync reads every email that arrived since the previous one, so nothing is missed between syncs. A very large backlog is spread over several syncs, up to 400 emails each. A sync uses about 1 Actions minute; private repositories get 2,000 free minutes a month.
 
-## 3. Vercel (the CRM website), deployed by GitHub Actions
+## 3. Vercel (the CRM website)
 
-GitHub Actions builds and deploys the site: every push to `master` goes to production, and every pull request gets a preview URL. The **Deploy to Vercel** workflow runs the tests first and deploys only if they pass. `vercel.json` turns off Vercel's own Git deployments so nothing deploys twice.
+Vercel deploys from GitHub on its own: every push to `master` goes to production and every pull request gets a preview URL. GitHub Actions runs the **CI** workflow (tests and build check) on the same pushes.
 
 1. On https://vercel.com, choose **Add New → Project** and import the GitHub repository. Leave Framework Preset as **Other**; `vercel.json` already sets the build.
-2. Under the project's **Settings → Environment Variables**, add these for Production and Preview:
+2. **Before pressing Deploy**, open **Environment Variables** on the import page and add:
    - `SUPABASE_URL` = Project URL
    - `SUPABASE_ANON_KEY` = anon / publishable key
-3. Collect three values for GitHub:
-   - **Token:** Vercel **Account Settings → Tokens → Create**, scoped to your team.
-   - **Org ID:** **Team Settings → General → Team ID** (for a personal account, **Account Settings → General → Vercel ID**).
-   - **Project ID:** the project's **Settings → General → Project ID**.
-4. In GitHub under **Settings → Secrets and variables → Actions → Secrets**, add `VERCEL_TOKEN`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID`.
-5. Under **Actions → Deploy to Vercel → Run workflow**, deploy for the first time. The run summary shows the site address.
-6. Open the site and sign in with a user from step 1.4.
-7. In Supabase under **Authentication → URL Configuration**, set **Site URL** to your Vercel address.
 
-Without the three Vercel secrets the workflow still runs the tests and skips the deploy with a warning.
+   Without them the build stops with "Missing SUPABASE_URL and SUPABASE_ANON_KEY". If that already happened, add them under the project's **Settings → Environment Variables** (Production and Preview), then **Deployments → ⋯ → Redeploy**.
+3. Deploy, then open the site and sign in with a user from step 1.4.
+4. In Supabase under **Authentication → URL Configuration**, set **Site URL** to your Vercel address.
 
 ### Enable the "Sync now" button
 
@@ -62,9 +56,9 @@ The Schedule page's **Sync now** button is the normal way to run the crawler. Pr
    - **Repository access:** only this repository
    - **Permissions → Actions:** Read and write. No other permissions are needed.
    - **Expiration:** up to a year. Set a reminder to renew it.
-2. In Vercel, add these Environment Variables, then redeploy with **Actions → Deploy to Vercel → Run workflow**:
+2. In Vercel, add these Environment Variables and redeploy:
    - `GH_DISPATCH_TOKEN` = the token
-   - `GH_REPO` = `kensaraworks/PartnerCRM` (your `owner/repo`)
+   - `GH_REPO` = `kensaraworks/PartnerCRM`. Optional when Vercel deploys from that repo.
    - `GH_BRANCH`: optional. Defaults to the repository's default branch (`master`).
 
 The button only works for signed-in users, and the token stays on Vercel's server. A sync takes about 1–2 minutes, mostly while GitHub starts a machine. The page shows "Syncing mail…" and refreshes on its own when the run finishes. Pressing it while a run is in progress does nothing.

@@ -1,8 +1,10 @@
 name: CI
 
-# Runs as the first job of "Deploy to Vercel" (every push and pull request), or by hand.
+# Tests every push and pull request. Vercel deploys the site itself from its Git integration.
 on:
-  workflow_call:
+  push:
+    branches: [master, main]
+  pull_request:
   workflow_dispatch:
 
 permissions:

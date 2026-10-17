@@ -9,6 +9,7 @@ const key = process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_PUBLISHABLE_KE
 
 if (!url || !key) {
   console.error('Missing SUPABASE_URL and SUPABASE_ANON_KEY (or SUPABASE_PUBLISHABLE_KEY).');
+  if (process.env.VERCEL) console.error('Add them in Vercel: Project → Settings → Environment Variables, then redeploy.');
   process.exit(1);
 }
 const jwtRole = (() => {
