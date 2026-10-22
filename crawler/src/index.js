@@ -16,6 +16,7 @@ import { mailboxesToRead } from './mailboxes.js';
 
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
+const rescan = args.includes('--rescan'); // re-read the whole lookback period, ignoring where the last sync stopped
 const flagValues = flag => {
   const i = args.indexOf(flag);
   if (i < 0) return [];
@@ -111,13 +112,16 @@ async function crawlMailbox(client, mailbox, { store, handle }) {
   let state = store ? await store.getState(stateKey) : null;
   let newUids;
 
-  if (state && state.uidValidity === uidValidity) {
+  const known = state && state.uidValidity === uidValidity;
+  if (known && !rescan) {
     newUids = (await client.search({ uid: `${state.lastUid + 1}:*` }, { uid: true }) || []).filter(u => u > state.lastUid);
   } else {
+    // First run or full rescan. Saved events are matched by their keys, so re-reading never duplicates them,
+    // and cached AI answers are reused. A rescan keeps lastUid, so stopping early never re-reads older mail twice.
     const since = new Date(Date.now() - cfg.lookbackDays * 864e5);
     newUids = await client.search({ since }, { uid: true }) || [];
-    state = { uidValidity, lastUid: 0, retry: {} };
-    console.log(`${mailbox}: first run, reading the last ${cfg.lookbackDays} days`);
+    if (!known) state = { uidValidity, lastUid: 0, retry: {} };
+    console.log(`${mailbox}: ${known ? 'full rescan' : 'first run'}, reading the last ${cfg.lookbackDays} days`);
   }
   state.retry ||= {};
 

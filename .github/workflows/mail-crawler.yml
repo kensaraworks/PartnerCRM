@@ -9,6 +9,14 @@ on:
         description: 'Dry run: save nothing to the schedule, print found meetings to the log (keep the repo private). AI answers are still cached for the next run.'
         type: boolean
         default: false
+      full_rescan:
+        description: 'Full rescan: re-read every email from the last N days (below), not just new ones. No duplicates; hidden and linked meetings are kept.'
+        type: boolean
+        default: false
+      lookback_days:
+        description: 'Days of mail to read on a first run or full rescan'
+        type: number
+        default: 21
 
 concurrency:
   group: mail-crawler
@@ -36,13 +44,14 @@ jobs:
       - run: npm ci
 
       - name: Read mailbox and update schedule
-        run: node src/index.js ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: node src/index.js ${{ inputs.dry_run && '--dry-run' || '' }} ${{ inputs.full_rescan && '--rescan' || '' }}
         env:
           IMAP_HOST: ${{ vars.IMAP_HOST || 'imap.hostinger.com' }}
           IMAP_USER: ${{ secrets.IMAP_USER }}
           IMAP_PASSWORD: ${{ secrets.IMAP_PASSWORD }}
           MAILBOXES: ${{ vars.MAILBOXES || 'INBOX' }}
           INCLUDE_SENT: ${{ vars.INCLUDE_SENT || 'true' }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days || 21 }}
           MAIL_TIMEZONE: ${{ vars.MAIL_TIMEZONE || 'Asia/Kolkata' }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
