@@ -20,7 +20,7 @@ permissions:
 jobs:
   crawl:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20  # the crawler stops itself after 11 minutes (MAX_RUN_MINUTES)
     defaults:
       run:
         working-directory: crawler
