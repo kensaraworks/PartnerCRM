@@ -173,3 +173,38 @@ test('AI answers are cached per email and reused by the next run', async () => {
   assert.equal(calls, 2, 'a different email is not served from the cache');
   assert.ok([...state.keys()].every(k => k.startsWith('ai:')));
 });
+
+test('a hung AI request times out, and a model that fails twice in a row is skipped for the rest of the run', async () => {
+  const calls = [];
+  const okBody = JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"meetings":[]}' }] } }] });
+  const fakeFetch = (url, init) => {
+    calls.push(url);
+    if (url.includes('gemini-3.8-flash')) {
+      // Never answers: only the abort signal ends it
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+    }
+    return Promise.resolve(new Response(okBody, { status: 200 }));
+  };
+  const extractor = createExtractor({
+    geminiKey: 'g', geminiModel: 'gemini-3.8-flash', geminiFallbackModel: 'gemini-3.5-flash-lite',
+    minIntervalMs: 0, geminiMinIntervalMs: 0, maxCallsPerRun: 20, maxBodyChars: 6000, requestTimeoutMs: 50,
+  }, { fetchImpl: fakeFetch, sleep: async () => {} });
+  const email = { subject: 'Call', text: 'Can we talk tomorrow at 3?', date: new Date('2026-10-17T05:00:00Z') };
+  const started = Date.now();
+  // Timeout timers don't hold the process open (a real socket would), so keep it alive meanwhile
+  const keepAlive = setInterval(() => {}, 1000);
+  try {
+    for (let i = 0; i < 4; i++) assert.equal((await extractor.extract(email, { timeZone: 'Asia/Kolkata' })).provider, 'gemini-3.5-flash-lite');
+  } finally { clearInterval(keepAlive); }
+  assert.ok(Date.now() - started < 2000, 'timeouts keep the run fast');
+  assert.equal(calls.filter(u => u.includes('gemini-3.8-flash')).length, 2, 'main model skipped after two failures in a row');
+  assert.equal(calls.length, 6);
+});
+
+test('an overloaded model error is reported briefly', async () => {
+  const body = JSON.stringify({ error: { code: 503, message: 'This model is currently experiencing high demand. Spikes in demand are usually temporary.', status: 'UNAVAILABLE' } });
+  const extractor = createExtractor({ geminiKey: 'g', geminiModel: 'gemini-3.8-flash', minIntervalMs: 0, geminiMinIntervalMs: 0, maxCallsPerRun: 5, maxBodyChars: 6000 },
+    { fetchImpl: async () => new Response(body, { status: 503 }), sleep: async () => {} });
+  await assert.rejects(extractor.extract({ subject: 's', text: 't' }, { timeZone: 'Asia/Kolkata' }),
+    err => err.retryable && /^gemini-3\.8-flash: HTTP 503: This model is currently experiencing high demand/.test(err.message));
+});

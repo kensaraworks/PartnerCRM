@@ -41,12 +41,27 @@ class AiError extends Error {
   constructor(message, retryable, status) { super(message); this.retryable = retryable; this.status = status; }
 }
 
-async function postJson(fetchImpl, url, headers, body) {
-  const res = await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
-  const text = await res.text();
+// Short reason from an API error body, e.g. 'This model is currently experiencing high demand.'
+const errorReason = text => {
+  try { const e = JSON.parse(text); return String(e.error?.message || e.error || e.message || text).slice(0, 120); }
+  catch { return String(text).slice(0, 120); }
+};
+
+async function postJson(fetchImpl, url, headers, body, timeoutMs = 45000) {
+  let res, text;
+  try {
+    res = await fetchImpl(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs), // an overloaded model can otherwise hang for minutes
+    });
+    text = await res.text();
+  } catch (err) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') throw new AiError(`no reply within ${Math.round(timeoutMs / 1000)} s`, true, 'timeout');
+    throw new AiError(`network error: ${err.message}`, true, 'network');
+  }
   if (!res.ok) {
     const retryable = res.status === 429 || res.status >= 500;
-    throw new AiError(`HTTP ${res.status}: ${text.slice(0, 300)}`, retryable, res.status);
+    throw new AiError(`HTTP ${res.status}: ${errorReason(text)}`, retryable, res.status);
   }
   return JSON.parse(text);
 }
@@ -60,7 +75,7 @@ async function callGemini(prompt, cfg, fetchImpl, model) {
     systemInstruction: { parts: [{ text: SYSTEM }] },
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     generationConfig,
-  });
+  }, cfg.requestTimeoutMs);
   const text = data.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
   return parseJsonLoose(text);
 }
@@ -70,14 +85,14 @@ async function callGrok(prompt, cfg, fetchImpl) {
     model: cfg.grokModel,
     temperature: 0,
     messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: prompt }],
-  });
+  }, cfg.requestTimeoutMs);
   return parseJsonLoose(data.choices?.[0]?.message?.content);
 }
 
 /**
  * Creates an extractor that spaces out calls and falls back from the main Gemini model
- * to the backup Gemini model, then Grok. A provider that answers 429 (free-tier limit
- * reached) is skipped for the rest of the run.
+ * to the backup Gemini model, then Grok. A provider is skipped for the rest of the run once
+ * it answers 429 (free-tier limit reached) or fails twice in a row (overloaded, timing out).
  */
 export function createExtractor(cfg, { fetchImpl = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
   const providers = [];
@@ -90,7 +105,13 @@ export function createExtractor(cfg, { fetchImpl = fetch, sleep = ms => new Prom
   if (cfg.grokKey) providers.push(['grok', callGrok]);
   const lastCall = {};
   const limited = new Set();
+  const failsInRow = {};
   let calls = 0;
+  const bench = (name, why) => {
+    if (limited.has(name)) return;
+    limited.add(name);
+    console.warn(`${name}: ${why}; using the next AI for the rest of this sync`);
+  };
 
   return {
     enabled: providers.length > 0,
@@ -109,10 +130,13 @@ export function createExtractor(cfg, { fetchImpl = fetch, sleep = ms => new Prom
         calls++;
         try {
           const out = await fn(prompt, cfg, fetchImpl);
+          failsInRow[name] = 0;
           return { provider: name, meetings: Array.isArray(out?.meetings) ? out.meetings : [] };
         } catch (err) {
           errors.push(`${name}: ${err.message}`);
-          if (err.status === 429) limited.add(name);
+          failsInRow[name] = (failsInRow[name] || 0) + 1;
+          if (err.status === 429) bench(name, 'free-tier limit reached');
+          else if (err.retryable && failsInRow[name] >= 2) bench(name, 'busy or not answering');
           if (calls >= cfg.maxCallsPerRun) break;
         }
       }

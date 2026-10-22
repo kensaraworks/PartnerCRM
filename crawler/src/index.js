@@ -27,7 +27,8 @@ const emlFiles = flagValues('--eml');
 const partnersFile = flagValues('--partners')[0];
 
 const cfg = loadConfig();
-const stats = { scanned: 0, aiCalls: 0, upserted: 0, skipped: 0, failed: 0 };
+const stats = { scanned: 0, aiCalls: 0, upserted: 0, skipped: 0, failed: 0, leftForNext: 0 };
+const deadline = Date.now() + cfg.maxRunMs;
 
 function need(value, name) {
   if (!value) { console.error(`Missing ${name}. See SETUP.md.`); process.exit(1); }
@@ -76,7 +77,7 @@ async function main() {
     stats.aiCalls = extractor.calls;
     if (runId) await store.finishRun(runId, stats, failure?.message);
   }
-  console.log(`Done: ${stats.scanned} emails scanned, ${stats.aiCalls} AI calls, ${extractor.cacheHits} AI answers reused, ${stats.upserted} events saved, ${stats.skipped} skipped, ${stats.failed} failed.`);
+  console.log(`Done: ${stats.scanned} emails scanned, ${stats.aiCalls} AI calls, ${extractor.cacheHits} AI answers reused, ${stats.upserted} events saved, ${stats.skipped} skipped, ${stats.failed} failed${stats.leftForNext ? `, ${stats.leftForNext} left for the next sync` : ''}.`);
   if (failure) throw failure;
 }
 
@@ -91,6 +92,7 @@ async function crawlImap({ store, handle }) {
     const mailboxes = mailboxesToRead(cfg.imap.mailboxes, await client.list(), { includeSent: cfg.imap.includeSent });
     console.log(`Reading: ${mailboxes.join(', ')}`);
     for (const mailbox of mailboxes) {
+      if (Date.now() > deadline) { console.log(`${mailbox}: skipped this time (time limit reached)`); continue; }
       const lock = await client.getMailboxLock(mailbox, { readOnly: true }); // never marks mail as read
       try {
         await crawlMailbox(client, mailbox, { store, handle });
@@ -128,7 +130,13 @@ async function crawlMailbox(client, mailbox, { store, handle }) {
   for await (const m of client.fetch(queue.join(','), { uid: true, size: true }, { uid: true })) sizes[m.uid] = m.size;
 
   let sinceSave = 0;
-  for (const uid of queue) {
+  for (const [i, uid] of queue.entries()) {
+    // Stop cleanly before the workflow's time limit; unread emails stay queued (lastUid isn't advanced past them)
+    if (Date.now() > deadline) {
+      stats.leftForNext += queue.length - i;
+      console.log(`${mailbox}: time limit reached, ${queue.length - i} emails left for the next sync`);
+      break;
+    }
     try {
       if ((sizes[uid] || 0) <= cfg.maxMessageBytes) {
         const msg = await client.fetchOne(String(uid), { source: true }, { uid: true });
@@ -140,7 +148,7 @@ async function crawlMailbox(client, mailbox, { store, handle }) {
       const tries = (state.retry[uid] || 0) + 1;
       if (err.retryable && tries < 4) state.retry[uid] = tries;
       else delete state.retry[uid];
-      console.warn(`${mailbox} uid ${uid}: ${err.retryable ? 'will retry' : 'skipped'} (${String(err.message).slice(0, 160)})`);
+      console.warn(`${mailbox} uid ${uid}: ${err.retryable ? 'will retry' : 'skipped'} (${String(err.message).slice(0, 400)})`);
     }
     if (!retryUids.includes(uid)) state.lastUid = Math.max(state.lastUid, uid);
     if (store && !dryRun && ++sinceSave >= 20) { await store.setState(stateKey, state); sinceSave = 0; }

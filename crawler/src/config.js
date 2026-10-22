@@ -34,11 +34,14 @@ export function loadConfig() {
       minIntervalMs: int('AI_MIN_INTERVAL_MS', 4500), // backup model and Grok: stays under free-tier requests-per-minute limits
       maxCallsPerRun: int('AI_MAX_CALLS_PER_RUN', 40),
       maxBodyChars: int('AI_MAX_BODY_CHARS', 6000),
+      requestTimeoutMs: int('AI_TIMEOUT_MS', 45000), // give up on one AI request after this long
     },
     timezone: env('MAIL_TIMEZONE', 'Asia/Kolkata'),
     lookbackDays: int('LOOKBACK_DAYS', 21),     // first run only: how far back to read
     lookaheadDays: int('LOOKAHEAD_DAYS', 90),   // how far ahead to expand recurring invites
     maxMessagesPerRun: int('MAX_MESSAGES_PER_RUN', 400),
     maxMessageBytes: int('MAX_MESSAGE_BYTES', 15 * 1024 * 1024),
+    // Stop starting new emails after this long and save progress, well inside the workflow's time limit
+    maxRunMs: int('MAX_RUN_MINUTES', 11) * 60 * 1000,
   };
 }

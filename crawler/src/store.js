@@ -30,6 +30,9 @@ export function createStore({ url, key }) {
       must(await sb.from('crawler_state').delete().like('key', `${prefix}%`).lt('updated_at', before.toISOString()));
     },
     async startRun() {
+      // A run that GitHub cancelled never finished; don't leave it showing as "running"
+      must(await sb.from('crawl_runs').update({ status: 'error', finished_at: new Date().toISOString(), error: 'Run was cancelled or timed out' })
+        .eq('status', 'running').lt('started_at', new Date(Date.now() - 20 * 60 * 1000).toISOString()));
       return must(await sb.from('crawl_runs').insert({ status: 'running' }).select('id').single()).id;
     },
     async finishRun(id, stats, error) {
