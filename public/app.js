@@ -1262,7 +1262,7 @@ function notesBoxHtml(value) {
       <div class="notes-actions">
         <button type="button" class="btn" id="mic-btn" aria-pressed="false">🎤 Speak</button>
         <select id="mic-lang" aria-label="Language you speak in"><option value="en-IN">English</option><option value="hi-IN">हिन्दी</option></select>
-        <button type="button" class="btn primary" id="organise-btn">✨ Organise notes</button>
+        <button type="button" class="btn primary" id="organise-btn">Organise notes</button>
         <span class="notes-status" id="notes-status" role="status"></span>
       </div>
       <div id="notes-review"></div>

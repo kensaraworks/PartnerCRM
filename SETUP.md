@@ -74,9 +74,9 @@ The button appears only for team members with sync rights (Prince); the server c
 
 ### Activity trail and quick notes
 1. In Supabase **SQL Editor**, run `supabase/migrations/20261023000000_activity_notes_reminders.sql`. From then on every change anyone makes is recorded: see the **Activity** page and the **History** box on each record.
-2. In Vercel **Settings → Environment Variables**, add `GEMINI_API_KEY` (the same key as in GitHub; `XAI_API_KEY` too if you use Grok) and redeploy. This turns on **✨ Organise notes** in the meeting form.
+2. In Vercel **Settings → Environment Variables**, add `GEMINI_API_KEY` (the same key as in GitHub; `XAI_API_KEY` too if you use Grok) and redeploy. This turns on **Organise notes** in the meeting form.
 
-In **Log meeting**, type or press **🎤 Speak** in **Quick notes** (voice typing works in Chrome and Edge, and on phones; choose English or हिन्दी). **✨ Organise notes** fills the discussion, conclusion, details to share and next steps, and lists the action items and new companies it heard. Untick anything you don't want, then **Save**: the meeting, its action items (linked to the meeting) and new prospects (stage *New lead*) are created together. The raw notes are kept with the meeting.
+In **Log meeting**, type or press **🎤 Speak** in **Quick notes** (voice typing works in Chrome and Edge, and on phones; choose English or हिन्दी). **Organise notes** fills the discussion, conclusion, details to share and next steps, and lists the action items and new companies it heard. Untick anything you don't want, then **Save**: the meeting, its action items (linked to the meeting) and new prospects (stage *New lead*) are created together. The raw notes are kept with the meeting.
 
 ### Reminders after each meeting
 A few minutes after a partner or prospect meeting in the Schedule ends, everyone who turned reminders on gets a notification: *Log your meeting with …*. Tapping it opens the Log meeting form for that meeting. Meetings already logged, hidden or cancelled get no reminder, and each meeting is reminded once.
