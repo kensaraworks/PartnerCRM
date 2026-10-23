@@ -58,6 +58,29 @@ window.createMockBackend = function createMockBackend() {
   const clone = x => JSON.parse(JSON.stringify(x));
   const delay = () => new Promise(r => setTimeout(r, 60));
 
+  // Mirrors the database's activity trigger (supabase/migrations/20261023000000_activity_notes_reminders.sql)
+  const TEAM = { prince: ['Prince', true], nitin: ['Nitin Arora', false], rudraksh: ['Rudraksh', false] };
+  const actorName = () => TEAM[(db.session?.user?.email || '').split(/[@.]/)[0].toLowerCase()]?.[0] || 'Someone';
+  function logActivity(action, table, rec, prev) {
+    db.activity_log ||= [];
+    let changes = null;
+    if (action === 'updated') {
+      changes = {};
+      for (const k of Object.keys(rec)) {
+        if (k !== 'updated_at' && k !== 'created_at' && JSON.stringify(rec[k] ?? null) !== JSON.stringify(prev[k] ?? null)) changes[k] = [prev[k] ?? null, rec[k] ?? null];
+      }
+      if (!Object.keys(changes).length) return;
+    }
+    const company = id => db.partners.find(p => p.id === id)?.company;
+    db.activity_log.push({
+      id: (db.activity_log[db.activity_log.length - 1]?.id || 0) + 1, at: new Date().toISOString(),
+      actor_name: actorName(), action, changes,
+      entity: table === 'partners' && rec.kind === 'prospect' ? 'prospects' : table,
+      record_id: rec.id || rec.name,
+      label: table === 'meetings' ? `${company(rec.partner_id)} · ${rec.meeting_type || 'Meeting'}` : rec.company || rec.item || rec.description || rec.project || rec.title || rec.name,
+    });
+  }
+
   function nextId(table) {
     const max = db[table].reduce((m, r) => Math.max(m, parseInt(String(r.id).split('-')[1], 10) || 0), table === 'partners' ? 14 : 0);
     return `${PREFIX[table]}-${String(max + 1).padStart(3, '0')}`;
@@ -69,10 +92,47 @@ window.createMockBackend = function createMockBackend() {
     async signOut() { db.session = null; persist(); },
     // Demo team: prince@… can sync; nitin@… and rudraksh@… can't; other emails aren't on the team
     async me(email) {
-      const team = { prince: ['Prince', true], nitin: ['Nitin Arora', false], rudraksh: ['Rudraksh', false] };
-      const m = team[email.split(/[@.]/)[0].toLowerCase()];
+      const m = TEAM[email.split(/[@.]/)[0].toLowerCase()];
       return m ? { full_name: m[0], can_sync: m[1] } : null;
     },
+    async team() { return Object.values(TEAM).map(([full_name]) => ({ full_name })); },
+    async getEvent(id) { return clone(db.scheduled_events.find(e => e.id === id) || null); },
+    async loadActivity({ cursor, ascending = false, recordId, entities, actor, limit = 100 } = {}) {
+      await delay();
+      let rows = (db.activity_log || []).filter(a => (!recordId || a.record_id === recordId) && (!entities || entities.includes(a.entity)) && (!actor || a.actor_name === actor));
+      rows = ascending ? rows.filter(a => !cursor || a.id > cursor) : rows.filter(a => !cursor || a.id < cursor).reverse();
+      return clone(rows.slice(0, limit));
+    },
+    // Stand-in for /api/organise-notes (Gemini): a few simple rules, enough to try the flow offline
+    async organiseNotes({ notes, me }) {
+      await new Promise(r => setTimeout(r, 400));
+      const sentences = notes.replace(/\s+/g, ' ').split(/(?<=[.!?])\s+/).map(s => s.trim()).filter(Boolean);
+      const pick = re => sentences.filter(s => re.test(s));
+      const conclusion = pick(/conclu|agreed|decided|decision/i).map(s => s.replace(/^(the )?conclusion( is)?:?\s*/i, '')).join(' ') || null;
+      const tasks = pick(/\b(will|to send|send|share|follow up|prepare|schedule)\b/i).filter(s => !/conclu/i.test(s));
+      const day = n => { const d = new Date(); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); };
+      const prospects = [...notes.matchAll(/\b(?:mentioned|introduced us to|referred us to|lead from)\s+([A-Z][\w&]*(?:\s+[A-Z][\w&]*)*)/g)].map(m => ({ company: m[1], why: m[0] }));
+      return {
+        meeting: {
+          discussion: sentences.filter(s => !tasks.includes(s) && !/conclu|agreed|decided/i.test(s)).map(s => `- ${s}`).join('\n') || null,
+          conclusion,
+          details_to_share: pick(/\b(deck|pricing|proposal|document|brochure)\b/i).map(s => `- ${s}`).join('\n') || null,
+          next_steps: tasks[0] || null,
+          next_meeting_date: null, meeting_type: null, our_attendees: me || null, partner_attendees: null,
+        },
+        action_items: tasks.map(s => ({
+          item: s.replace(/^(I|we|they|he|she)\s+(will|'ll)\s+/i, '').replace(/^./, c => c.toUpperCase()),
+          owner: /^(I|we)\b/i.test(s) ? me : null,
+          due_date: /friday|this week/i.test(s) ? day(3) : /next week/i.test(s) ? day(7) : null,
+          direction: /^(I|we)\b/i.test(s) ? 'We → Partner' : /^(they|he|she)\b/i.test(s) ? 'Partner → Us' : null,
+          category: /pricing/i.test(s) ? 'Pricing' : /deck|document/i.test(s) ? 'Document' : /proposal/i.test(s) ? 'Proposal' : 'Follow-up',
+        })),
+        new_prospects: prospects,
+        provider: 'demo',
+      };
+    },
+    async savePushSubscription(sub) { db.push_subscriptions = [...(db.push_subscriptions || []).filter(s => s.endpoint !== sub.endpoint), sub]; persist(); },
+    async removePushSubscription(endpoint) { db.push_subscriptions = (db.push_subscriptions || []).filter(s => s.endpoint !== endpoint); persist(); },
     async loadAll() {
       await delay();
       return clone({ lists: db.lists, partners: db.partners, meetings: db.meetings, actions: db.actions, opportunities: db.opportunities, engagements: db.engagements });
@@ -86,14 +146,18 @@ window.createMockBackend = function createMockBackend() {
       await delay();
       const now = new Date().toISOString();
       const rec = { ...(table === 'partners' ? { kind: 'prospect' } : {}), ...row, id: PREFIX[table] ? nextId(table) : crypto.randomUUID(), created_at: now, updated_at: now };
-      db[table].push(rec); persist();
+      db[table].push(rec);
+      logActivity('created', table, rec);
+      persist();
       return clone(rec);
     },
     async update(table, id, patch) {
       await delay();
       const i = db[table].findIndex(r => r.id === id);
       if (i < 0) throw new Error(`${id} not found`);
-      db[table][i] = { ...db[table][i], ...patch, id, updated_at: new Date().toISOString() };
+      const prev = db[table][i];
+      db[table][i] = { ...prev, ...patch, id, updated_at: new Date().toISOString() };
+      logActivity('updated', table, db[table][i], prev);
       persist();
       return clone(db[table][i]);
     },
@@ -102,7 +166,9 @@ window.createMockBackend = function createMockBackend() {
       for (const t of LINKS[table] || []) {
         if (db[t].some(r => r[fk[table]] === id)) throw new Error('This record is linked to other records (meetings, action items, …). Delete or re-link those first.');
       }
+      const gone = db[table].find(r => r.id === id);
       db[table] = db[table].filter(r => r.id !== id);
+      if (gone) logActivity('deleted', table, gone);
       persist();
     },
     async saveLists(rows) { await delay(); db.lists = clone(rows); persist(); },
@@ -117,6 +183,8 @@ window.createMockBackend = function createMockBackend() {
           logged_meeting_id: null, title: 'Toshi Consulting – cloud partnership call', starts_at: d.toISOString(), ends_at: new Date(d.getTime() + 30 * 60000).toISOString(),
           meeting_link: 'https://meet.google.com/tsh-cloud-abc', platform: 'Google Meet', organizer: 'team@toshiconsulting.com', partner_id: 'PT-003' });
         Object.assign(run, { status: 'ok', finished_at: new Date().toISOString(), emails_scanned: 7, ai_calls: 2, events_upserted: 1 });
+        db.activity_log ||= [];
+        db.activity_log.push({ id: (db.activity_log[db.activity_log.length - 1]?.id || 0) + 1, at: new Date().toISOString(), actor_name: 'Mail sync', action: 'synced', entity: 'crawl_runs', record_id: String(run.id), label: 'Mail sync finished', changes: { emails_scanned: 7, events_upserted: 1 } });
         persist();
       }, 4000);
       return { ok: true };

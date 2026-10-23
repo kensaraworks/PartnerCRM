@@ -20,9 +20,12 @@ Only the three people in `supabase/team.sql` can sign in: Prince, Nitin Arora an
 
 ## Pages
 
+- **Activity**: everything everyone did, in time order (who created, edited or deleted what, and the exact changes), plus finished mail syncs. Each record also has a **History** box.
 - **Dashboard**: today's partner meetings, the Excel tracker's metrics, action items due, and pipeline and engagement status.
 - **Schedule**: one day at a time with times, join links (Meet, Zoom, Teams…), RSVP status, *Log meeting*, and the next 7 days.
 - **Partners**: companies with an agreed NDA, MoU or contract, with everything linked to each one, including upcoming meetings from mail.
 - **Prospects**: companies you are meeting while exploring a partnership, tracked by stage (New lead → In discussion → NDA sent → …). **NDA signed: make partner** moves a prospect to Partners and keeps its history.
+- **Log meeting → Quick notes**: type or speak the meeting in one box; **Organise notes** fills the conclusion and other fields and proposes action items and new prospects to create with the meeting.
+- **Meeting reminders**: a push notification on phone or desktop when a partner meeting ends, to log it (turn on in **Lists & Data**).
 - **Meetings / Action Items / Opportunities / Engagements**: same fields as the Excel sheets, with search, filters, sorting and CSV export.
 - **Lists & Data**: dropdown values and exports.

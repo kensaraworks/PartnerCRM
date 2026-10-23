@@ -27,6 +27,9 @@ jobs:
         working-directory: crawler
         run: npm ci && npm test
 
+      - name: API tests
+        run: npm ci && npm test
+
       - name: Syntax-check front end, API and scripts
         run: for f in public/app.js api/*.js scripts/*.js server.js tools/*.js; do node --check "$f"; done
 

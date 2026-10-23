@@ -21,5 +21,7 @@ if (key.startsWith('sb_secret_') || jwtRole === 'service_role') {
 }
 
 const out = path.join(__dirname, '..', 'public', 'config.js');
-fs.writeFileSync(out, `window.CRM_CONFIG = ${JSON.stringify({ supabaseUrl: url, supabaseAnonKey: key })};\n`);
+// Public half of the Web Push key pair (meeting reminders); optional
+const vapidPublicKey = process.env.VAPID_PUBLIC_KEY || '';
+fs.writeFileSync(out, `window.CRM_CONFIG = ${JSON.stringify({ supabaseUrl: url, supabaseAnonKey: key, vapidPublicKey })};\n`);
 console.log(`Wrote ${path.relative(process.cwd(), out)}`);

@@ -70,7 +70,26 @@ The Schedule page's **Sync now** button is the normal way to run the crawler. Pr
 
 The button appears only for team members with sync rights (Prince); the server checks this too, and the token stays on Vercel's server. A sync takes about 1–2 minutes, mostly while GitHub starts a machine. The page shows "Syncing mail…" and refreshes on its own when the run finishes. Pressing it while a run is in progress does nothing.
 
-## How the Schedule is built
+## 4. Activity trail, quick notes and meeting reminders
+
+### Activity trail and quick notes
+1. In Supabase **SQL Editor**, run `supabase/migrations/20261023000000_activity_notes_reminders.sql`. From then on every change anyone makes is recorded: see the **Activity** page and the **History** box on each record.
+2. In Vercel **Settings → Environment Variables**, add `GEMINI_API_KEY` (the same key as in GitHub; `XAI_API_KEY` too if you use Grok) and redeploy. This turns on **Organise notes** in the meeting form.
+
+In **Log meeting**, type or press **🎤 Speak** in **Quick notes** (voice typing works in Chrome and Edge, and on phones; choose English or हिन्दी). **Organise notes** fills the discussion, conclusion, details to share and next steps, and lists the action items and new companies it heard. Untick anything you don't want, then **Save**: the meeting, its action items (linked to the meeting) and new prospects (stage *New lead*) are created together. The raw notes are kept with the meeting.
+
+### Reminders after each meeting
+A few minutes after a partner or prospect meeting in the Schedule ends, everyone who turned reminders on gets a notification: *Log your meeting with …*. Tapping it opens the Log meeting form for that meeting. Meetings already logged, hidden or cancelled get no reminder, and each meeting is reminded once.
+
+1. **Make a key pair.** On your computer, in the `PartnerCRM` folder: `npm install`, then `npx web-push generate-vapid-keys`.
+2. **In Vercel**, add `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` (from step 1) and `VAPID_SUBJECT` = `mailto:prince@kensara.in`.
+3. **In Supabase SQL Editor**, open `supabase/reminders.sql`, check the site address on the line marked `SITE`, and run it. Copy the secret it shows into Vercel as `NOTIFY_SECRET`.
+4. **Redeploy** in Vercel.
+5. **On each phone and computer**, open the CRM → **Lists & Data → Meeting reminders → Turn on for this device**, and allow notifications. **iPhone/iPad:** first tap Share → **Add to Home Screen**, open the CRM from the Home Screen icon, and turn reminders on there (Apple only allows notifications for Home Screen apps). **Send a test notification** checks the device.
+
+Reminders come from meetings in the Schedule, so they depend on mail being synced (**Sync now**) after the invite arrives.
+
+
 
 - The crawler signs in to Hostinger over **IMAP** with read-only access. It never marks mail as read, moves it or deletes it.
 - It reads **Inbox and Sent**. The Sent folder is found automatically, so invites and meeting emails you send are picked up too, and a partner is recognised from the To/Cc addresses. An invite in both folders is saved once.
