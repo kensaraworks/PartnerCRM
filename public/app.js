@@ -68,6 +68,15 @@ function friendlyError(error) {
 function createSupabaseBackend({ supabaseUrl, supabaseAnonKey }) {
   const sb = window.supabase.createClient(supabaseUrl, supabaseAnonKey);
   const must = ({ data, error }) => { if (error) throw friendlyError(error); return data; };
+  // Calls one of the site's /api functions as the signed-in user
+  async function postApi(path, payload) {
+    const token = (await sb.auth.getSession()).data.session?.access_token;
+    const res = await fetch(path, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 404) throw new Error('This works on the deployed site (Vercel), not the local preview.');
+    if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+    return body;
+  }
   return {
     async session() { return (await sb.auth.getSession()).data.session; },
     async signIn(email, password) { must(await sb.auth.signInWithPassword({ email, password })); },
@@ -92,6 +101,26 @@ function createSupabaseBackend({ supabaseUrl, supabaseAnonKey }) {
     async update(table, id, patch) { return must(await sb.from(table).update(patch).eq('id', id).select().single()); },
     async remove(table, id) { must(await sb.from(table).delete().eq('id', id)); },
     async saveLists(rows) { must(await sb.from('lists').upsert(rows)); },
+    async team() { return must(await sb.from('team_members').select('full_name, email').order('full_name')); },
+    async getEvent(id) { return must(await sb.from('scheduled_events').select('*').eq('id', id).maybeSingle()); },
+    /** Activity trail, newest first (or oldest first); `cursor` is the last id already shown. */
+    async loadActivity({ cursor, ascending = false, recordId, entities, actor, limit = 100 } = {}) {
+      let q = sb.from('activity_log').select('*').order('id', { ascending }).limit(limit);
+      if (cursor) q = ascending ? q.gt('id', cursor) : q.lt('id', cursor);
+      if (recordId) q = q.eq('record_id', recordId);
+      if (entities) q = q.in('entity', entities);
+      if (actor) q = q.eq('actor_name', actor);
+      return must(await q);
+    },
+    async organiseNotes(payload) { return postApi('/api/organise-notes', payload); },
+    async savePushSubscription(sub) {
+      const email = (await sb.auth.getSession()).data.session?.user?.email?.toLowerCase();
+      must(await sb.from('push_subscriptions').upsert({
+        endpoint: sub.endpoint, email, p256dh: sub.keys.p256dh, auth: sub.keys.auth,
+        user_agent: navigator.userAgent.slice(0, 200), last_seen: new Date().toISOString(),
+      }));
+    },
+    async removePushSubscription(endpoint) { must(await sb.from('push_subscriptions').delete().eq('endpoint', endpoint)); },
     async triggerSync() {
       const token = (await sb.auth.getSession()).data.session?.access_token;
       const res = await fetch('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
@@ -218,6 +247,7 @@ const SCHEMA = {
       { k: 'owner', l: 'Meeting Owner' },
       { k: 'our_attendees', l: 'Our Attendees' },
       { k: 'partner_attendees', l: 'Partner Attendees' },
+      { k: 'notes', l: 'Quick notes', t: 'notes' },
       { k: 'agenda', l: 'Agenda', t: 'textarea' },
       { k: 'discussion', l: 'Key Discussion Points', t: 'textarea' },
       { k: 'conclusion', l: 'Conclusion / Decisions', t: 'textarea' },
@@ -511,6 +541,17 @@ function syncNoteHtml() {
   return `<span class="sync-note" id="sync-note">Mail last synced ${esc(fmtAgo(r.finished_at || r.started_at))}</span>`;
 }
 
+const REMINDER_NUDGE_KEY = 'crm-reminder-nudge-dismissed';
+async function reminderNudge() {
+  let dismissed = false;
+  try { dismissed = localStorage.getItem(REMINDER_NUDGE_KEY) === '1'; } catch { /* private mode */ }
+  const box = $('#reminder-nudge');
+  if (dismissed || !box || !['off', 'needs-install'].includes(await reminderState())) return;
+  box.innerHTML = `<div class="nudge"><span>🔔 Get a reminder on this device to log each partner meeting when it ends.</span>
+    <a class="btn small primary" href="#/settings">Set up reminders</a><button class="icon-btn" id="nudge-x" aria-label="Dismiss">✕</button></div>`;
+  $('#nudge-x').onclick = () => { try { localStorage.setItem(REMINDER_NUDGE_KEY, '1'); } catch { /* ignore */ } box.innerHTML = ''; };
+}
+
 function renderDashboard() {
   setTitle('Dashboard');
   const acts = DB.actions, opps = DB.opportunities, engs = DB.engagements;
@@ -543,6 +584,7 @@ function renderDashboard() {
   const recent = sortRows('meetings', DB.meetings, { k: 'date', dir: -1 }).slice(0, 5);
 
   view().innerHTML = `
+    <div id="reminder-nudge"></div>
     <div class="kpis">
       ${kpi('Meetings today', today.length, '#/schedule')}
       ${kpi('Open action items', acts.filter(isOpenAction).length, '#/actions?q=0')}
@@ -582,6 +624,7 @@ function renderDashboard() {
         </div>
       </div>
     </div>`;
+  reminderNudge();
 }
 
 const SCHED = { mode: 'partner' }; // partner | all | dismissed
@@ -639,6 +682,17 @@ async function renderSchedule(params) {
     </div>`;
 
   if ($('#sync-btn')) $('#sync-btn').onclick = startSync;
+
+  // Opened from a "Log your meeting" reminder: #/schedule?log=<event id>
+  const logId = params.get('log');
+  if (logId) {
+    history.replaceState(null, '', `#/schedule${params.get('d') ? `?d=${params.get('d')}` : ''}`);
+    let ev = DB.events.find(x => x.id === logId);
+    if (!ev) { try { ev = await backend.getEvent(logId); } catch { ev = null; } }
+    if (!ev) toast('That meeting is no longer in the schedule.', true);
+    else if (ev.logged_meeting_id) { toast(`Already logged as ${ev.logged_meeting_id}.`); location.hash = `#/meetings/${ev.logged_meeting_id}`; }
+    else logMeetingFromEvent(ev);
+  }
   $('#sched-date').onchange = e => e.target.value && (location.hash = `#/schedule?d=${e.target.value}`);
   $$('[data-mode]').forEach(b => b.onclick = () => { SCHED.mode = b.dataset.mode; route(); });
 }
@@ -778,7 +832,7 @@ function renderDetail(ent, id) {
 
   const statusField = cfg.fields.find(f => f.t === 'select' && /status|stage/i.test(f.l));
   const fieldsHtml = cfg.fields.map(f =>
-    `<div class="${f.t === 'textarea' ? 'full' : ''}"><div class="f-label">${esc(f.l)}</div><div class="f-value">${cellHtml(f, r)}</div></div>`).join('');
+    `<div class="${f.t === 'textarea' || f.t === 'notes' ? 'full' : ''}"><div class="f-label">${esc(f.l)}</div><div class="f-value">${cellHtml(f, r)}</div></div>`).join('');
 
   let extra = '';
   if (ent === 'engagements' && isNum(r.contract_value) && isNum(r.our_share)) {
@@ -835,7 +889,9 @@ function renderDetail(ent, id) {
     <div class="stack">
       <div class="card"><div class="card-body"><div class="fields">${fieldsHtml}${extra}</div></div></div>
       ${related}
+      <div class="card"><div class="card-head"><h3>History</h3><a href="#/activity">All activity</a></div><div id="history"><div class="empty">Loading…</div></div></div>
     </div>`;
+  fillHistory(ent, r.id);
 
   $('#edit-btn').onclick = () => openForm(ent, r);
   $('#del-btn').onclick = () => removeRecord(ent, r);
@@ -851,11 +907,249 @@ function renderDetail(ent, id) {
   if ($('#done-btn')) $('#done-btn').onclick = () => saveRecord('actions', r.id, { status: 'Done', completed_on: r.completed_on || todayStr() });
 }
 
-function renderSettings() {
+// ---------- activity trail ----------
+const ACT_TYPES = [
+  ['', 'Everything', null],
+  ['org', 'Partners & prospects', ['partners', 'prospects']],
+  ['meetings', 'Meetings', ['meetings']],
+  ['actions', 'Action items', ['actions']],
+  ['opportunities', 'Opportunities', ['opportunities']],
+  ['engagements', 'Engagements', ['engagements']],
+  ['schedule', 'Schedule', ['scheduled_events']],
+  ['sync', 'Mail syncs', ['crawl_runs']],
+  ['lists', 'Dropdown lists', ['lists']],
+];
+const ACT = { type: '', actor: '', order: 'desc', items: [], more: false };
+const ACT_PAGE = 100;
+const HIDDEN_CHANGES = new Set(['partner_locked', 'reminded_at', 'kind']);
+
+function actFieldDef(entity, key) {
+  if (entity === 'scheduled_events') return { k: key, l: { partner_id: 'Company', logged_meeting_id: 'Logged as', status: 'Status', starts_at: 'Starts', title: 'Title' }[key] || key, t: key === 'partner_id' ? 'partner' : null };
+  return SCHEMA[entity]?.fields.find(f => f.k === key) || { k: key, l: key.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()) };
+}
+
+function actValue(f, v) {
+  if (v === null || v === undefined || v === '') return '—';
+  if (Array.isArray(v)) return `${v.length} value${v.length === 1 ? '' : 's'}`;
+  if (f.t === 'partner' || f.k === 'partner_id') return partnerName(v);
+  if (f.t === 'date') return fmtDate(v);
+  if (f.t === 'money') return fmtMoney(v);
+  const s = String(v);
+  return s.length > 90 ? `${s.slice(0, 90)}…` : s;
+}
+
+function actLink(a) {
+  if (a.action === 'deleted' || !a.record_id) return null;
+  if (a.entity === 'partners' || a.entity === 'prospects') return DB.partners.some(p => p.id === a.record_id) ? orgHref(a.record_id) : null;
+  if (a.entity === 'scheduled_events') return '#/schedule';
+  if (a.entity === 'lists') return '#/settings';
+  return SCHEMA[a.entity] ? `#/${a.entity}/${encodeURIComponent(a.record_id)}` : null;
+}
+
+/** One line of the trail: who did what, to which record, and what changed. */
+function activityItemHtml(a, { showRecord = true } = {}) {
+  const who = `<strong>${esc(a.actor_name || 'Someone')}</strong>`;
+  const href = actLink(a);
+  const name = SCHEMA[a.entity] ? `${esc(a.record_id)}${a.label ? ` · ${esc(a.label)}` : ''}` : esc(a.label || a.record_id || '');
+  const rec = !showRecord ? '' : href ? `<a href="${href}">${name}</a>` : `<span class="act-gone">${name}</span>`;
+  const ch = a.changes || {};
+  let what;
+  if (a.entity === 'crawl_runs') {
+    what = a.label === 'Mail sync failed'
+      ? `<span class="act-verb">mail sync failed</span>${ch.error ? `: ${esc(String(ch.error).slice(0, 120))}` : ''}`
+      : `<span class="act-verb">finished a mail sync</span>: ${esc(ch.emails_scanned ?? 0)} emails checked, ${esc(ch.events_upserted ?? 0)} meetings saved`;
+    return `<div class="act-line">${who} ${what}</div>`;
+  }
+  if (a.entity === 'scheduled_events' && a.action === 'updated') {
+    if (ch.status?.[1] === 'dismissed') what = `hid ${rec} from the schedule`;
+    else if (ch.status?.[0] === 'dismissed') what = `restored ${rec} to the schedule`;
+    else if (ch.logged_meeting_id?.[1]) what = `logged ${rec} as <a href="#/meetings/${esc(ch.logged_meeting_id[1])}">${esc(ch.logged_meeting_id[1])}</a>`;
+    else if (ch.partner_id?.[1]) what = `linked ${rec} to <a href="${orgHref(ch.partner_id[1])}">${esc(partnerName(ch.partner_id[1]))}</a>`;
+    if (what) return `<div class="act-line">${who} ${what}</div>`;
+  }
+  if (a.action === 'updated' && ch.kind) {
+    what = ch.kind[1] === 'partner' ? `made ${rec} a <span class="badge green">Partner</span>` : `moved ${rec} back to prospects`;
+  } else {
+    const noun = a.entity === 'scheduled_events' ? 'schedule entry' : a.entity === 'lists' ? 'dropdown list' : (SCHEMA[a.entity]?.singular || a.entity).toLowerCase();
+    what = `<span class="act-verb">${esc(a.action)}</span> ${showRecord ? `${noun} ${rec}` : `this ${noun}`}`;
+  }
+  const changes = a.action === 'updated' ? Object.entries(ch).filter(([k]) => !HIDDEN_CHANGES.has(k)).map(([k, [from, to]]) => {
+    const f = actFieldDef(a.entity, k);
+    return `<li><span class="act-field">${esc(f.l)}</span> ${esc(actValue(f, from))} → ${esc(actValue(f, to))}</li>`;
+  }).join('') : '';
+  return `<div class="act-line">${who} ${what}</div>${changes ? `<ul class="act-changes">${changes}</ul>` : ''}`;
+}
+
+function activityListHtml(items, opts) {
+  if (!items.length) return '<div class="empty">Nothing recorded yet.</div>';
+  let day = '';
+  return `<ol class="activity">${items.map(a => {
+    const d = new Date(a.at);
+    const ds = localDateStr(d);
+    const head = ds !== day ? `<li class="act-day">${esc(ds === todayStr() ? 'Today' : ds === todayStr(-1) ? 'Yesterday' : fmtLongDate(ds))}</li>` : '';
+    day = ds;
+    return `${head}<li class="act-item"><time datetime="${esc(a.at)}">${esc(fmtTime(d))}</time><div>${activityItemHtml(a, opts)}</div></li>`;
+  }).join('')}</ol>`;
+}
+
+async function loadActivityPage(reset) {
+  const type = ACT_TYPES.find(t => t[0] === ACT.type);
+  const last = ACT.items[ACT.items.length - 1];
+  const rows = await backend.loadActivity({
+    cursor: reset ? null : last?.id, ascending: ACT.order === 'asc', entities: type?.[2] || null, actor: ACT.actor || null, limit: ACT_PAGE,
+  });
+  ACT.items = reset ? rows : ACT.items.concat(rows);
+  ACT.more = rows.length === ACT_PAGE;
+}
+
+async function renderActivity() {
+  setTitle('Activity');
+  const people = [...TEAM.map(t => t.full_name), 'Mail sync'];
+  view().innerHTML = `
+    <div class="toolbar">
+      <select id="act-type" aria-label="What">${ACT_TYPES.map(([v, l]) => `<option value="${v}" ${ACT.type === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+      <select id="act-actor" aria-label="Who"><option value="">Everyone</option>${people.map(n => `<option ${ACT.actor === n ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
+      <div class="seg">${[['desc', 'Newest first'], ['asc', 'Oldest first']].map(([v, l]) => `<button data-order="${v}" class="${ACT.order === v ? 'active' : ''}">${l}</button>`).join('')}</div>
+    </div>
+    <div class="card" id="act-card"><div class="empty">Loading…</div></div>`;
+  const draw = () => {
+    $('#act-card').innerHTML = activityListHtml(ACT.items) + (ACT.more ? '<div class="act-more"><button class="btn" id="act-more">Show more</button></div>' : '');
+    if ($('#act-more')) $('#act-more').onclick = async () => { $('#act-more').disabled = true; await loadActivityPage(false); draw(); };
+  };
+  const reload = async () => {
+    try { await loadActivityPage(true); draw(); }
+    catch (err) { $('#act-card').innerHTML = `<div class="empty">${esc(err.message)}</div>`; }
+  };
+  $('#act-type').onchange = e => { ACT.type = e.target.value; reload(); };
+  $('#act-actor').onchange = e => { ACT.actor = e.target.value; reload(); };
+  $$('[data-order]').forEach(b => b.onclick = () => { ACT.order = b.dataset.order; renderActivity(); });
+  await reload();
+}
+
+// History box on a record page: everything that happened to this record, newest first
+async function fillHistory(ent, id) {
+  const box = $('#history');
+  if (!box) return;
+  try {
+    const rows = await backend.loadActivity({ recordId: id, entities: tableOf(ent) === 'partners' ? ['partners', 'prospects'] : [ent], limit: 50 });
+    if (box.isConnected) box.innerHTML = activityListHtml(rows, { showRecord: false });
+  } catch (err) {
+    if (box.isConnected) box.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+// ---------- meeting reminders (Web Push) ----------
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isInstalledApp = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+async function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  try { await navigator.serviceWorker.register('/sw.js'); } catch { /* reminders just stay unavailable */ }
+  // A tapped reminder with the CRM already open asks this tab to go to the meeting
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data?.type === 'open') location.hash = new URL(e.data.url).hash;
+  });
+}
+
+function vapidKeyBytes(b64) {
+  const s = (b64 + '='.repeat((4 - (b64.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(s), c => c.charCodeAt(0));
+}
+
+async function currentPushSubscription() {
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.getRegistration('/');
+  return reg ? reg.pushManager.getSubscription() : null;
+}
+
+/** off | on | blocked | needs-install (iPhone: add to Home Screen first) | unsupported | not-configured */
+async function reminderState() {
+  if (isIOS && !isInstalledApp()) return 'needs-install';
+  if (!pushSupported()) return 'unsupported';
+  if (!CFG.vapidPublicKey) return 'not-configured';
+  if (Notification.permission === 'denied') return 'blocked';
+  return (await currentPushSubscription()) && Notification.permission === 'granted' ? 'on' : 'off';
+}
+
+async function turnOnReminders() {
+  try {
+    if (await Notification.requestPermission() !== 'granted') { toast('Notifications were not allowed. You can allow them in the browser settings for this site.', true); return false; }
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription()
+      || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes(CFG.vapidPublicKey) });
+    await backend.savePushSubscription(sub.toJSON());
+    toast('Reminders are on for this device.');
+    return true;
+  } catch (err) { toast(`Could not turn on reminders: ${err.message}`, true); return false; }
+}
+
+async function turnOffReminders() {
+  try {
+    const sub = await currentPushSubscription();
+    if (sub) { await backend.removePushSubscription(sub.endpoint); await sub.unsubscribe(); }
+    toast('Reminders are off for this device.');
+  } catch (err) { toast(err.message, true); }
+}
+
+async function testReminder() {
+  try {
+    if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') { toast('Notifications were not allowed.', true); return; }
+    const reg = await navigator.serviceWorker.ready;
+    await reg.showNotification('Log your meeting with CertPro', {
+      body: 'This is a test. Real reminders arrive a few minutes after a partner meeting ends.',
+      icon: '/brand/icon-192.png', badge: '/brand/favicon-32.png', tag: 'test', data: { url: '/#/schedule' },
+    });
+  } catch (err) { toast(err.message, true); }
+}
+
+// Re-save this device's subscription now and then, so devices still in use keep getting reminders
+async function refreshPushSubscription() {
+  try {
+    const sub = Notification.permission === 'granted' ? await currentPushSubscription() : null;
+    if (sub) await backend.savePushSubscription(sub.toJSON());
+  } catch { /* not important */ }
+}
+
+const REMINDER_TEXT = {
+  on: 'On for this device. A few minutes after a partner or prospect meeting ends, you get a notification to log it.',
+  off: 'Get a notification on this device a few minutes after each partner or prospect meeting ends, so it gets logged while it is fresh.',
+  blocked: 'Notifications are blocked for this site. Allow them in your browser\'s site settings, then come back here.',
+  'needs-install': 'On iPhone and iPad: tap Share, then “Add to Home Screen”, open the CRM from the Home Screen, and turn reminders on there.',
+  unsupported: "This browser can't show reminders. Use Chrome, Edge or Safari (on iPhone, from the Home Screen).",
+  'not-configured': 'Reminders are not set up yet: VAPID keys are missing in Vercel (see SETUP.md).',
+};
+
+async function remindersCardHtml() {
+  const state = await reminderState();
+  return `
+    <div class="card" id="reminders-card">
+      <div class="card-head"><h3>Meeting reminders ${state === 'on' ? badge('On', 'green') : ''}</h3></div>
+      <div class="card-body">
+        <p class="hint">${esc(REMINDER_TEXT[state])}</p>
+        <div class="data-actions">
+          ${state === 'off' ? '<button class="btn primary" id="rem-on">Turn on for this device</button>' : ''}
+          ${state === 'on' ? '<button class="btn" id="rem-off">Turn off for this device</button>' : ''}
+          ${['on', 'off', 'not-configured'].includes(state) ? '<button class="btn" id="rem-test">Send a test notification</button>' : ''}
+        </div>
+      </div>
+    </div>`;
+}
+
+function bindRemindersCard() {
+  const redraw = async () => { const card = $('#reminders-card'); if (card) { card.outerHTML = await remindersCardHtml(); bindRemindersCard(); } };
+  if ($('#rem-on')) $('#rem-on').onclick = async () => { if (await turnOnReminders()) redraw(); };
+  if ($('#rem-off')) $('#rem-off').onclick = async () => { await turnOffReminders(); redraw(); };
+  if ($('#rem-test')) $('#rem-test').onclick = testReminder;
+}
+
+async function renderSettings() {
   setTitle('Lists & Data');
   const names = Object.keys(DB.lists);
+  const reminders = await remindersCardHtml();
   view().innerHTML = `
     <div class="stack">
+      ${reminders}
       <div class="card">
         <div class="card-head"><h3>Dropdown lists</h3><button class="btn primary" id="save-lists">Save lists</button></div>
         <div class="card-body">
@@ -885,6 +1179,7 @@ function renderSettings() {
       toast('Lists saved');
     } catch (e) { toast(e.message, true); }
   };
+  bindRemindersCard();
   $$('[data-export]').forEach(b => b.onclick = () => exportCsv(b.dataset.export));
   $('#backup-btn').onclick = () => {
     const { events, lastRun, ...data } = DB;
@@ -930,7 +1225,7 @@ function openForm(ent, rec = null, prefill = {}, afterSave = null, title = null)
   const values = rec ? { ...rec, ...prefill } : { ...cfg.defaults(), ...prefill };
   formCtx = { ent, id: rec?.id || null, afterSave };
   $('#modal-title').textContent = title || (rec ? `Edit ${cfg.singular} ${rec.id}` : `New ${cfg.singular}`);
-  $('#modal-body').innerHTML = cfg.fields.map(f => `
+  $('#modal-body').innerHTML = cfg.fields.map(f => f.t === 'notes' ? notesBoxHtml(values[f.k]) : `
     <label class="${f.t === 'textarea' || f.hint ? 'full' : ''}" for="in-${f.k}">
       <span>${esc(f.l)}${f.req ? ' <span class="req">*</span>' : ''}</span>
       ${fieldInput(f, values[f.k])}
@@ -949,8 +1244,179 @@ function openForm(ent, rec = null, prefill = {}, afterSave = null, title = null)
     if (status.value === 'Done' && !done.value) done.value = todayStr();
   };
 
+  if ($('#in-notes')) {
+    $('#mic-btn').onclick = toggleDictation;
+    $('#organise-btn').onclick = organiseNotes;
+  }
+
   $('#modal').showModal();
   $('#modal-body').querySelector('input:not([disabled]), select, textarea')?.focus();
+}
+
+// ---------- quick notes: type or speak, then organise into the meeting, action items and prospects ----------
+function notesBoxHtml(value) {
+  return `
+    <div class="full notes-box">
+      <label for="in-notes"><span>Quick notes</span><span class="notes-sub">Type or speak everything in one go: what was discussed, the conclusion, who will do what by when, and any new companies that came up.</span></label>
+      <textarea name="notes" id="in-notes" rows="5" placeholder="e.g. Met Priya from CertPro. They will send their SOC 2 partner deck by Friday. I'll share our pricing next week. Conclusion: we start a referral pilot in November. She mentioned Acme Labs needs ISO 27001 help.">${esc(value ?? '')}</textarea>
+      <div class="notes-actions">
+        <button type="button" class="btn" id="mic-btn" aria-pressed="false">🎤 Speak</button>
+        <select id="mic-lang" aria-label="Language you speak in"><option value="en-IN">English</option><option value="hi-IN">हिन्दी</option></select>
+        <button type="button" class="btn primary" id="organise-btn">✨ Organise notes</button>
+        <span class="notes-status" id="notes-status" role="status"></span>
+      </div>
+      <div id="notes-review"></div>
+    </div>`;
+}
+
+const SpeechRecognitionApi = window.SpeechRecognition || window.webkitSpeechRecognition;
+let dictation = null;
+
+function setNotesStatus(text) { if ($('#notes-status')) $('#notes-status').textContent = text; }
+
+function toggleDictation() {
+  if (dictation) { dictation.stop(); return; }
+  if (!SpeechRecognitionApi) {
+    toast("Voice typing isn't available in this browser. Use Chrome or Edge, or the mic on your phone's keyboard.", true);
+    return;
+  }
+  const ta = $('#in-notes'), btn = $('#mic-btn');
+  const rec = new SpeechRecognitionApi();
+  rec.lang = $('#mic-lang').value;
+  rec.continuous = true;
+  rec.interimResults = true;
+  let text = ta.value ? ta.value.replace(/\s*$/, ' ') : '';
+  let keepGoing = true;
+  const ctl = { stop() { keepGoing = false; rec.stop(); } };
+  rec.onresult = e => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) text += r[0].transcript.trim() + ' ';
+      else interim += r[0].transcript;
+    }
+    ta.value = text + interim;
+    ta.scrollTop = ta.scrollHeight;
+  };
+  rec.onerror = e => {
+    if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(e.error)) { keepGoing = false; toast('Allow microphone access to speak your notes.', true); }
+    else if (e.error === 'network') { keepGoing = false; toast('Voice typing needs an internet connection.', true); }
+  };
+  // Browsers end a session after a pause; carry on until the person presses Stop
+  rec.onend = () => {
+    if (keepGoing && dictation === ctl) { try { rec.start(); return; } catch { /* fall through */ } }
+    if (dictation === ctl) dictation = null;
+    if (btn.isConnected) { btn.textContent = '🎤 Speak'; btn.classList.remove('recording'); btn.setAttribute('aria-pressed', 'false'); }
+    setNotesStatus('');
+  };
+  dictation = ctl;
+  rec.start();
+  btn.textContent = '■ Stop';
+  btn.classList.add('recording');
+  btn.setAttribute('aria-pressed', 'true');
+  setNotesStatus('Listening… speak naturally, then press Stop.');
+}
+$('#modal').addEventListener('close', () => dictation?.stop());
+
+let TEAM = [];
+
+async function organiseNotes() {
+  dictation?.stop();
+  const notes = $('#in-notes').value.trim();
+  if (!notes) { toast('Type or speak your notes first.', true); $('#in-notes').focus(); return; }
+  const btn = $('#organise-btn');
+  btn.disabled = true;
+  setNotesStatus('Organising your notes…');
+  try {
+    const out = await backend.organiseNotes({
+      notes,
+      meeting: { company: partnerName($('#in-partner_id').value), date: $('#in-date').value, agenda: $('#in-agenda').value },
+      lists: { meetingTypes: DB.lists['Meeting Type'] || [], directions: DB.lists['Direction'] || [], categories: DB.lists['Category'] || [] },
+      team: TEAM.map(t => t.full_name),
+      me: ME.full_name,
+      companies: DB.partners.map(p => p.company),
+    });
+    applyOrganisedNotes(out);
+    setNotesStatus('Done. Check the highlighted fields and the list below, then Save.');
+  } catch (err) {
+    setNotesStatus('');
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function applyOrganisedNotes(out) {
+  let filled = 0;
+  for (const [k, v] of Object.entries(out.meeting || {})) {
+    const el = $(`#in-${k}`);
+    if (!el || !v) continue;
+    if (!el.value.trim()) el.value = v;
+    else if (el.tagName === 'TEXTAREA' && !el.value.includes(v)) el.value = `${el.value.trim()}\n${v}`;
+    else continue;
+    el.classList.add('ai-filled');
+    filled++;
+  }
+  const actions = out.action_items || [];
+  const prospects = (out.new_prospects || []).filter(p => !DB.partners.some(x => x.company.toLowerCase() === p.company.toLowerCase()));
+  const row = (kind, i, inner) => `<div class="review-row"><input type="checkbox" checked data-review="${kind}" data-i="${i}" aria-label="Create this">${inner}</div>`;
+  $('#notes-review').innerHTML = `
+    <div class="review">
+      ${filled ? `<p class="hint">${filled} meeting field${filled > 1 ? 's' : ''} filled in (highlighted below).</p>` : ''}
+      <div class="review-head">Action items to create <span class="n">${actions.length}</span></div>
+      ${actions.length ? actions.map((a, i) => row('action', i, `
+        <input class="r-item" value="${esc(a.item)}" aria-label="Action item">
+        <input class="r-owner" value="${esc(a.owner || '')}" placeholder="Owner" aria-label="Owner">
+        <input class="r-due" type="date" value="${esc(a.due_date || '')}" aria-label="Due date">
+        <input class="r-direction" type="hidden" value="${esc(a.direction || '')}"><input class="r-category" type="hidden" value="${esc(a.category || '')}">`)).join('')
+        : '<p class="hint">None found in the notes.</p>'}
+      <div class="review-head">New prospects to add <span class="n">${prospects.length}</span></div>
+      ${prospects.length ? prospects.map((p, i) => row('prospect', i, `
+        <input class="r-company" value="${esc(p.company)}" aria-label="Company">
+        <input class="r-contact" value="${esc(p.contact || '')}" placeholder="Contact person" aria-label="Contact person">
+        <input class="r-email" type="hidden" value="${esc(p.email || '')}"><input class="r-website" type="hidden" value="${esc(p.website || '')}">
+        <input class="r-focus" type="hidden" value="${esc(p.focus_areas || p.why || '')}">
+        ${p.why ? `<span class="review-why">${esc(p.why)}</span>` : ''}`)).join('')
+        : '<p class="hint">No new companies mentioned.</p>'}
+      <p class="hint">Untick anything you don't want. Save creates the meeting and the ticked items together.</p>
+    </div>`;
+}
+
+/** The ticked rows of the review list, read before the form closes. */
+function collectReview() {
+  const val = (row, cls) => row.querySelector(cls)?.value.trim() || null;
+  const ticked = kind => $$(`#notes-review [data-review="${kind}"]:checked`).map(cb => cb.closest('.review-row'));
+  return {
+    actions: ticked('action').map(r => ({ item: val(r, '.r-item'), owner: val(r, '.r-owner'), due_date: val(r, '.r-due'), direction: val(r, '.r-direction'), category: val(r, '.r-category') })).filter(a => a.item),
+    prospects: ticked('prospect').map(r => ({ company: val(r, '.r-company'), contact: val(r, '.r-contact'), email: val(r, '.r-email'), website: val(r, '.r-website'), focus_areas: val(r, '.r-focus') })).filter(p => p.company),
+  };
+}
+
+async function createFromNotes(meeting, review) {
+  let actions = 0, prospects = 0;
+  const problems = [];
+  for (const a of review.actions) {
+    try {
+      DB.actions.push(await backend.insert('actions', {
+        ...a, partner_id: meeting.partner_id, meeting_id: meeting.id, date_raised: meeting.date || todayStr(), status: 'Open',
+      }));
+      actions++;
+    } catch (err) { problems.push(err.message); }
+  }
+  for (const p of review.prospects) {
+    if (DB.partners.some(x => x.company.toLowerCase() === p.company.toLowerCase())) continue;
+    try {
+      DB.partners.push(await backend.insert('partners', {
+        ...p, kind: 'prospect', prospect_stage: 'New lead',
+        lead_source: `Mentioned in meeting ${meeting.id} with ${partnerName(meeting.partner_id)}`,
+      }));
+      prospects++;
+    } catch (err) { problems.push(err.message); }
+  }
+  const made = [actions && `${actions} action item${actions > 1 ? 's' : ''}`, prospects && `${prospects} new prospect${prospects > 1 ? 's' : ''}`].filter(Boolean);
+  if (problems.length) toast(`Meeting ${meeting.id} saved, but some items failed: ${problems[0]}`, true);
+  else if (made.length) toast(`Meeting ${meeting.id} saved with ${made.join(' and ')}`);
+  route();
 }
 
 $('#modal-form').addEventListener('submit', async e => {
@@ -974,11 +1440,13 @@ $('#modal-form').addEventListener('submit', async e => {
   if (problem) { toast(problem, true); return; }
   if (ent === 'opportunities') data.last_updated = todayStr();
   if (ent === 'actions' && data.status === 'Done' && !data.completed_on) data.completed_on = todayStr();
+  const review = ent === 'meetings' && $('#notes-review .review') ? collectReview() : null;
   $('#modal-save').disabled = true;
   const saved = await saveRecord(ent, id, data);
   $('#modal-save').disabled = false;
   if (saved) {
     $('#modal').close();
+    if (review && (review.actions.length || review.prospects.length)) await createFromNotes(saved, review);
     if (afterSave) afterSave(saved);
     else if (!id) location.hash = `#/${ent}/${saved.id}`;
   }
@@ -1051,7 +1519,8 @@ async function route() {
 
   if (SCHEMA[section]) id ? renderDetail(section, id) : renderList(section, params);
   else if (section === 'schedule') await renderSchedule(params);
-  else if (section === 'settings') renderSettings();
+  else if (section === 'settings') await renderSettings();
+  else if (section === 'activity') await renderActivity();
   else renderDashboard();
 }
 
@@ -1133,6 +1602,7 @@ async function boot() {
     ME = me;
     $('#user-email').textContent = me.full_name;
     $('#user-email').title = session.user.email;
+    TEAM = await backend.team().catch(() => []);
     const data = await backend.loadAll();
     DB = { ...DB, ...data, lists: Object.fromEntries(data.lists.map(l => [l.name, l.items])) };
     await loadEvents(todayStr(-7), todayStr(60));
@@ -1141,6 +1611,8 @@ async function boot() {
   }
   $('#login').hidden = true;
   $('#shell').hidden = false;
+  await registerServiceWorker();
+  refreshPushSubscription();
   await route();
 }
 

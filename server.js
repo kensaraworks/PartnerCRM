@@ -14,12 +14,15 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
+  '.webp': 'image/webp', '.webmanifest': 'application/manifest+json',
 };
 
 http.createServer((req, res) => {
   const { pathname } = new URL(req.url, 'http://localhost');
-  if (pathname === '/api/sync' && !MOCK) {
-    return require('./api/sync.js')(req, res).catch(err => { res.statusCode = 500; res.end(JSON.stringify({ error: err.message })); });
+  // API functions (Vercel runs these in production): /api/<name> -> api/<name>.js
+  const api = pathname.match(/^\/api\/([a-z-]+)$/);
+  if (api && !MOCK && fs.existsSync(path.join(__dirname, 'api', `${api[1]}.js`))) {
+    return require(`./api/${api[1]}.js`)(req, res).catch(err => { res.statusCode = 500; res.end(JSON.stringify({ error: err.message })); });
   }
   if (MOCK && pathname === '/config.js') {
     res.writeHead(200, { 'Content-Type': MIME['.js'], 'Cache-Control': 'no-cache' });
