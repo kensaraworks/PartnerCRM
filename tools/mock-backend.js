@@ -1,7 +1,7 @@
 /* In-browser stand-in for Supabase, used by `npm run dev:mock` to preview the UI
    without a Supabase project. Data lives in localStorage; nothing leaves the browser. */
 window.createMockBackend = function createMockBackend() {
-  const KEY = 'partner-crm-mock-v3';
+  const KEY = 'partner-crm-mock-v4';
   const PREFIX = { partners: 'PT', meetings: 'PM', actions: 'AI', opportunities: 'OP', engagements: 'EN' };
   const LINKS = { partners: ['meetings', 'actions', 'opportunities', 'engagements'], meetings: ['actions', 'opportunities'] };
   const fk = { partners: 'partner_id', meetings: 'meeting_id' };
@@ -49,7 +49,12 @@ window.createMockBackend = function createMockBackend() {
       ev({ source_key: 'demo6', source: 'email-ai', title: 'SoftExpert demo for GRC suite', starts_at: at(3, 14, 0), ends_at: at(3, 15, 0), meeting_link: 'https://meet.google.com/xyz-uvwx-rst', platform: 'Google Meet', organizer: 'india@softexpert.com', partner_id: 'PT-011' }),
     ];
     const lastRun = { id: 1, started_at: new Date(Date.now() - 9 * 60000).toISOString(), finished_at: new Date(Date.now() - 8 * 60000).toISOString(), status: 'ok', emails_scanned: 42, ai_calls: 6, events_upserted: 6 };
-    return { lists, partners, meetings: [], actions: [], opportunities: [], engagements: [], scheduled_events: events, crawl_runs: [lastRun], session: { user: { email: 'prince@demo.local' } } };
+    const meetings = [{ id: 'PM-001', date: at(-1, 11, 0).slice(0, 10), time: '11:00 AM', partner_id: 'PT-013', meeting_type: 'Introduction', mode: 'Online', owner: 'Prince',
+      our_attendees: 'Prince', partner_attendees: 'Sales team, CertPro', agenda: 'CertPro x Kensara: SOC 2 referrals', discussion: '- SOC 2 referrals for BFSI clients\n- CertPro audits, we implement',
+      conclusion: 'Start a referral pilot in November.', next_steps: 'Prince sends the pricing sheet.', notes: 'Fathom summary (demo).', source: 'fathom', source_id: 'demo-1', source_url: 'https://fathom.video/share/demo' }];
+    const actions = [{ id: 'AI-001', meeting_id: 'PM-001', partner_id: 'PT-013', date_raised: meetings[0].date, item: 'Send pricing sheet', owner: 'Prince', direction: 'We → Partner', status: 'Open' }];
+    const fathom_inbox = [{ recording_id: 'demo-1', received_at: at(-1, 11, 40), status: 'logged', meeting_id: 'PM-001', error: null }];
+    return { lists, partners, meetings, actions, opportunities: [], engagements: [], scheduled_events: events, crawl_runs: [lastRun], fathom_inbox, session: { user: { email: 'prince@demo.local' } } };
   }
 
   let db;
@@ -132,6 +137,7 @@ window.createMockBackend = function createMockBackend() {
       };
     },
     async savePushSubscription(sub) { db.push_subscriptions = [...(db.push_subscriptions || []).filter(s => s.endpoint !== sub.endpoint), sub]; persist(); },
+    async fathomInbox() { return clone(db.fathom_inbox || []); },
     async removePushSubscription(endpoint) { db.push_subscriptions = (db.push_subscriptions || []).filter(s => s.endpoint !== endpoint); persist(); },
     async loadAll() {
       await delay();

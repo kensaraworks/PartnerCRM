@@ -91,6 +91,35 @@ Reminders come from meetings in the Schedule, so they depend on mail being synce
 
 
 
+## 5. Fathom: meetings logged automatically
+
+When Fathom finishes processing a recorded meeting (Zoom, Teams or Meet), it sends the meeting to the CRM, which logs it with no one typing anything:
+- **Meeting**: date and time, attendees, owner, and Gemini's discussion points, conclusion, details to share, next steps and next meeting date. Fathom's summary and the recording link are kept in Quick notes. It is tagged **Auto-logged by Fathom** (Meetings → filter *Auto-logged by Fathom*).
+- **Host company**: recognised from the outside attendees' email domain (website or *Other email domains*). If it isn't in the CRM yet, it is added as a prospect (stage *New lead*). Meetings with only our own team are skipped.
+- **Action items** (from Fathom, with owners and due dates) and **opportunities** (stage *Identified*), linked to the meeting.
+- The matching Schedule entry is marked as logged, so no reminder is sent for it.
+
+Fathom's own summary email keeps arriving as usual. Without `GEMINI_API_KEY` in Vercel, meetings are still logged, with Fathom's summary as the discussion and Fathom's action items, but no opportunities. **Lists & Data → Fathom** shows what arrived and whether it was logged.
+
+Setup (once):
+1. In Supabase **SQL Editor**, run `supabase/migrations/20261024000000_fathom.sql`. The last line shows a secret: add it in Vercel as `FATHOM_INGEST_SECRET`.
+2. Redeploy in Vercel, so `/api/fathom` is live.
+3. In Fathom, create the webhook (Fathom's API docs → *Create a webhook*, with your Fathom API key):
+   ```json
+   {
+     "destination_url": "https://partner-crm-lac.vercel.app/api/fathom",
+     "triggered_for": ["my_recordings", "shared_external_recordings"],
+     "include_summary": true,
+     "include_action_items": true,
+     "include_transcript": false,
+     "include_crm_matches": false
+   }
+   ```
+   The reply contains `"secret": "whsec_…"`: add it in Vercel as `FATHOM_WEBHOOK_SECRET` and **redeploy again**.
+4. Record a short test meeting with Fathom and check **Lists & Data → Fathom**.
+
+## How the Schedule is built
+
 - The crawler signs in to Hostinger over **IMAP** with read-only access. It never marks mail as read, moves it or deletes it.
 - It reads **Inbox and Sent**. The Sent folder is found automatically, so invites and meeting emails you send are picked up too, and a partner is recognised from the To/Cc addresses. An invite in both folders is saved once.
 - **Calendar invites** (Google Calendar, Outlook/Teams, Zoom) are read exactly, whether or not you accepted them. This covers recurring series and cancellations. "Not responded" shows when you haven't replied.

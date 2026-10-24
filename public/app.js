@@ -121,6 +121,7 @@ function createSupabaseBackend({ supabaseUrl, supabaseAnonKey }) {
       }));
     },
     async removePushSubscription(endpoint) { must(await sb.from('push_subscriptions').delete().eq('endpoint', endpoint)); },
+    async fathomInbox() { return must(await sb.from('fathom_inbox').select('recording_id, received_at, status, meeting_id, error').order('received_at', { ascending: false }).limit(8)); },
     async triggerSync() {
       const token = (await sb.auth.getSession()).data.session?.access_token;
       const res = await fetch('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
@@ -164,12 +165,13 @@ const TONES = {
   Open: 'blue', 'In Progress': 'amber', Done: 'green', 'On Hold': 'gray',
   Identified: 'gray', Exploring: 'blue', Proposal: 'purple', Negotiation: 'amber', Converted: 'green', Dropped: 'gray',
   'On Track': 'green', 'At Risk': 'red', Delayed: 'amber', Completed: 'blue',
-  None: 'gray', NDA: 'blue', MoU: 'purple', Contract: 'green', OVERDUE: 'red',
+  None: 'gray', NDA: 'blue', MoU: 'purple', Contract: 'green', OVERDUE: 'red', Fathom: 'purple',
 };
 const badge = (v, tone) => (v ? `<span class="badge ${tone || TONES[v] || ''}">${esc(v)}</span>` : '');
 
 // ---------- schema (mirrors the Excel sheets) ----------
 const ID_FIELD = { k: 'id', l: 'ID' };
+const SOURCE_FIELD = { k: '_source', l: 'Source', t: 'computed', get: r => (r.source === 'fathom' ? 'Fathom' : '') };
 const OVERDUE_FIELD = { k: '_overdue', l: 'Overdue', t: 'computed', get: r => (isOverdue(r) ? 'OVERDUE' : '') };
 
 const SCHEMA = {
@@ -254,14 +256,16 @@ const SCHEMA = {
       { k: 'details_to_share', l: 'Details to Share (Summary)', t: 'textarea' },
       { k: 'next_steps', l: 'Next Steps', t: 'textarea' },
       { k: 'next_meeting_date', l: 'Next Meeting Date', t: 'date' },
+      { k: 'source_url', l: 'Recording', t: 'url', placeholder: 'Link to the Fathom recording, if any' },
     ],
-    columns: ['id', 'date', 'partner_id', 'meeting_type', 'mode', 'agenda', 'next_meeting_date', 'owner'],
+    columns: ['id', 'date', 'partner_id', 'meeting_type', 'agenda', 'next_meeting_date', 'owner', '_source'],
     defaults: () => ({ date: todayStr() }),
     sort: { k: 'date', dir: -1 },
     quick: [
       { l: 'All', fn: () => true },
       { l: 'Follow-up scheduled', fn: r => r.next_meeting_date && r.next_meeting_date >= todayStr() },
       { l: 'This month', fn: r => (r.date || '').slice(0, 7) === todayStr().slice(0, 7) },
+      { l: 'Auto-logged by Fathom', fn: r => r.source === 'fathom' },
     ],
   },
   actions: {
@@ -354,6 +358,7 @@ const SCHEMA = {
 function fieldDef(ent, k) {
   if (k === 'id') return ID_FIELD;
   if (k === '_overdue') return OVERDUE_FIELD;
+  if (k === '_source') return SOURCE_FIELD;
   return SCHEMA[ent].fields.find(f => f.k === k);
 }
 const rawValue = (f, r) => (f.t === 'computed' ? f.get(r) : r[f.k]);
@@ -874,6 +879,7 @@ function renderDetail(ent, id) {
           ${statusField ? badge(r[statusField.k]) : ''}
           ${ent === 'actions' && isOverdue(r) ? badge('OVERDUE') : ''}
           ${ent === 'prospects' ? badge('Prospect', 'purple') : ''}
+          ${ent === 'meetings' && r.source === 'fathom' ? `${badge('Auto-logged by Fathom', 'purple')}${r.source_url ? ` <a href="${esc(webUrl(r.source_url))}" target="_blank" rel="noopener">Open recording</a>` : ''}` : ''}
           ${r.partner_id ? `<a href="${orgHref(r.partner_id)}">${esc(partnerName(r.partner_id))}</a>${prospectTag(r.partner_id)}` : ''}
           ${r.meeting_id ? `<span>from <a href="#/meetings/${esc(r.meeting_id)}">${esc(r.meeting_id)}</a></span>` : ''}
         </div>
@@ -1143,13 +1149,34 @@ function bindRemindersCard() {
   if ($('#rem-test')) $('#rem-test').onclick = testReminder;
 }
 
+// Fathom: what arrived lately and whether it was logged (setup in SETUP.md)
+async function fathomCardHtml() {
+  let rows;
+  try { rows = await backend.fathomInbox(); } catch { return ''; }   // migration not run yet
+  const status = { logged: badge('Logged', 'green'), skipped: badge('Skipped', 'gray'), error: badge('Failed', 'red'), received: badge('Processing', 'amber') };
+  return `
+    <div class="card">
+      <div class="card-head"><h3>Fathom</h3><a href="#/meetings?q=3">Auto-logged meetings</a></div>
+      <div class="card-body">
+        <p class="hint">Meetings Fathom records are logged here automatically, with the host company, opportunities and action items. ${rows.length ? 'Latest:' : 'Nothing received yet.'}</p>
+        ${rows.length ? `<ul class="fathom-list">${rows.map(r => `<li>
+          <span class="nowrap">${esc(fmtDate(localDateStr(new Date(r.received_at))))} ${esc(fmtTime(new Date(r.received_at)))}</span>
+          ${status[r.status] || badge(r.status)}
+          ${r.meeting_id ? `<a href="#/meetings/${esc(r.meeting_id)}">${esc(r.meeting_id)}</a>` : ''}
+          ${r.error ? `<span class="hint">${esc(r.error)}</span>` : ''}</li>`).join('')}</ul>` : ''}
+      </div>
+    </div>`;
+}
+
 async function renderSettings() {
   setTitle('Lists & Data');
   const names = Object.keys(DB.lists);
   const reminders = await remindersCardHtml();
+  const fathom = await fathomCardHtml();
   view().innerHTML = `
     <div class="stack">
       ${reminders}
+      ${fathom}
       <div class="card">
         <div class="card-head"><h3>Dropdown lists</h3><button class="btn primary" id="save-lists">Save lists</button></div>
         <div class="card-body">
