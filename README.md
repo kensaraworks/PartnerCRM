@@ -1,5 +1,6 @@
 # Partner CRM
 
+
 A CRM built from `Partner_Meet_Tracker.xlsx`. It covers Partners, Meetings, Action Items, Opportunities and Engagements, plus a **Schedule** of upcoming partner meetings read automatically from the Hostinger mailbox.
 
 | Part | Where it runs | Folder |
