@@ -2,8 +2,6 @@
 // Starts and stops recordings (the audio work happens in offscreen.html), shows "REC" on the icon,
 // and hands finished transcripts to the CRM tab, opening it if needed.
 
-import './platforms.js';
-
 const CRM_URLS = ['https://partner-crm-lac.vercel.app/*', 'http://localhost:4300/*'];
 const CRM_HOME = 'https://partner-crm-lac.vercel.app/';
 
@@ -47,9 +45,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'start': {
         // Called from the popup, which the person opened on the meeting tab
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tab || (!self.meetingPlatform(tab.url || '') && !msg.anyTab)) {
-          return sendResponse({ ok: false, error: 'Open the meeting tab first (Google Meet, or Teams or Zoom in the browser), then click Record.' });
-        }
+        // Any ordinary tab can be recorded (fallback for any call in the browser); Chrome refuses its own pages
+        if (!tab) return sendResponse({ ok: false, error: 'No tab to record.' });
         const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
         await ensureOffscreen();
         const res = await toOffscreen({ type: 'start', streamId, title: tab.title, url: tab.url, language: msg.language });

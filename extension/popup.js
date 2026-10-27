@@ -36,18 +36,19 @@ async function draw() {
   }
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const platform = self.meetingPlatform(tab?.url || '');
+  const platform = self.meetingPlatform(tab?.url || '');                 // only used to name the call
+  const capturable = /^(https?|file):/.test(tab?.url || '') || !tab?.url;   // Chrome blocks chrome:// and the Web Store
   const mic = await micAllowed();
   main.innerHTML = `
     ${count ? `<p>${count} transcript${count > 1 ? 's' : ''} waiting for the CRM. <a href="#" id="send">Send to CRM</a></p>` : ''}
     ${draft?.text ? `<p class="error">A recording was interrupted. <a href="#" id="recover">Send what was transcribed</a></p>` : ''}
     ${st.error ? `<p class="error">${esc(st.error)}</p>` : ''}
     ${!mic ? '<p class="muted">Your microphone isn\'t allowed yet, so only the others would be transcribed. <a href="#" id="allow">Allow microphone</a> (once)</p>' : ''}
-    ${platform ? `
-      <p class="muted">Records this ${esc(platform)} tab and your microphone, and transcribes them on this computer. Tell the others you're taking AI notes.</p>
-      <button class="rec" id="start">● Record this meeting</button>`
-    : `<p class="muted">This tab isn't recognised as a meeting. Open your call in the browser (Google Meet, or Teams or Zoom on the web) and click this icon on that tab. For the Teams or Zoom desktop apps, use ● Record in the CRM.</p>
-       ${/^https:/.test(tab?.url || '') ? '<button id="start-any">Record this tab anyway</button>' : ''}`}`;
+    ${capturable ? `
+      <p class="muted">Records ${platform ? `this ${esc(platform)} tab` : 'this tab\'s sound'} and your microphone, and transcribes them on this computer. Tell the others you're taking AI notes.</p>
+      <button class="rec" id="start">● Record ${platform ? 'this meeting' : 'this tab'}</button>
+      ${platform ? '' : '<p class="muted">Tip: click this icon on the meeting\'s own tab. For the Teams or Zoom desktop apps, use ● Record in the CRM.</p>'}`
+    : '<p class="muted">Chrome doesn\'t let extensions record its own pages. Click this icon on the meeting\'s tab.</p>'}`;
   if ($('#send')) $('#send').onclick = e => { e.preventDefault(); send({ type: 'send-pending' }); };
   if ($('#recover')) $('#recover').onclick = async e => { e.preventDefault(); await send({ type: 'recover-draft' }); draw(); };
   if ($('#allow')) $('#allow').onclick = e => { e.preventDefault(); chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') }); };
@@ -58,7 +59,6 @@ async function draw() {
     draw();
   });
   startWith($('#start'), {});
-  startWith($('#start-any'), { anyTab: true });
 }
 
 draw();
