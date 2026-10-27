@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Partner CRM Recorder",
-  "version": "1.0.0",
-  "description": "Transcribes the Google Meet tab and your microphone on this computer, then logs the meeting in Partner CRM. No bot joins the call.",
+  "version": "1.1.0",
+  "description": "Transcribes the meeting tab (Google Meet, or Teams or Zoom in the browser) and your microphone on this computer, then logs the meeting in Partner CRM. No bot joins the call.",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",

@@ -1,4 +1,4 @@
-// Popup: Record this Meet tab, see progress, Stop & log, Discard.
+// Popup: Record this meeting tab (Meet, or Teams/Zoom in the browser), see progress, Stop & log, Discard.
 const $ = s => document.querySelector(s);
 const send = msg => chrome.runtime.sendMessage(msg);
 const pad = n => String(n).padStart(2, '0');
@@ -36,17 +36,17 @@ async function draw() {
   }
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const onMeet = /^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(tab?.url || '');
+  const platform = self.meetingPlatform(tab?.url || '');
   const mic = await micAllowed();
   main.innerHTML = `
     ${count ? `<p>${count} transcript${count > 1 ? 's' : ''} waiting for the CRM. <a href="#" id="send">Send to CRM</a></p>` : ''}
     ${draft?.text ? `<p class="error">A recording was interrupted. <a href="#" id="recover">Send what was transcribed</a></p>` : ''}
     ${st.error ? `<p class="error">${esc(st.error)}</p>` : ''}
     ${!mic ? '<p class="muted">Your microphone isn\'t allowed yet, so only the others would be transcribed. <a href="#" id="allow">Allow microphone</a> (once)</p>' : ''}
-    ${onMeet ? `
-      <p class="muted">Records this Meet tab and your microphone, and transcribes them on this computer. Tell the others you're taking AI notes.</p>
+    ${platform ? `
+      <p class="muted">Records this ${esc(platform)} tab and your microphone, and transcribes them on this computer. Tell the others you're taking AI notes.</p>
       <button class="rec" id="start">● Record this meeting</button>`
-    : '<p class="muted">Open your Google Meet call, then click this icon on the Meet tab to record it.</p>'}`;
+    : '<p class="muted">Open your call in the browser (Google Meet, or Teams or Zoom on the web), then click this icon on that tab to record it. For the Teams or Zoom desktop apps, use ● Record in the CRM.</p>'}`;
   if ($('#send')) $('#send').onclick = e => { e.preventDefault(); send({ type: 'send-pending' }); };
   if ($('#recover')) $('#recover').onclick = async e => { e.preventDefault(); await send({ type: 'recover-draft' }); draw(); };
   if ($('#allow')) $('#allow').onclick = e => { e.preventDefault(); chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') }); };
