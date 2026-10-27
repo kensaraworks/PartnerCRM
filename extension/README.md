@@ -8,7 +8,7 @@ Records a **Google Meet**, **Microsoft Teams (web)** or **Zoom (web client)** ca
    cd extension
    node build.js
    ```
-   This downloads Whisper's runtime into `extension/vendor/` (about 14 MB).
+   This downloads Whisper's runtime into `extension/vendor/` (about 24 MB).
 2. In Chrome (or Edge) open `chrome://extensions`, switch on **Developer mode** (top right), click **Load unpacked** and choose the `extension` folder.
 3. Pin it: puzzle-piece icon → pin **Partner CRM Recorder**.
 4. Click the icon → **Allow microphone** → **Allow**. This is needed once so your own voice is included.
@@ -25,7 +25,9 @@ The first recording downloads the Whisper model once (about 75 MB, from Hugging 
 The **Teams and Zoom desktop apps** aren't browser tabs, so no extension can hear them: use **● Record** inside the CRM for those (SETUP.md section 6).
 
 ## Update
-After `git pull`: `node build.js` (only if the build changed), then press **Reload** on the extension in `chrome://extensions`.
+After `git pull`: `node build.js` (needed when the runtime changed, e.g. for 1.4.0), then press **Reload** on the extension in `chrome://extensions`.
 
 ## Where it runs
-Whisper runs on your computer's processor, inside the extension's hidden page (WebAssembly, one CPU core). A 30-second piece takes roughly 10–15 seconds on a typical laptop, so it keeps up with the call. Nothing runs on Vercel or any server.
+Whisper runs on your own computer, inside the extension's hidden page. If the computer has a graphics chip Chrome can use (WebGPU, most laptops from the last few years), it runs there: several times faster than the processor. Otherwise it runs on the processor (WebAssembly, one core), which can fall behind a long call; the popup shows how many pieces are still waiting. Nothing runs on Vercel or any server.
+
+The first recording on the graphics chip downloads a version of Whisper suited to it (about 130 MB, once); the processor version is about 75 MB.

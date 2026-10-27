@@ -8,24 +8,33 @@ env.allowLocalModels = false;   // models come from the Hugging Face hub, cached
 const MODELS = ['onnx-community/whisper-base', 'Xenova/whisper-base'];   // same model, two publishers
 let transcriber = null;
 
-// Ways to load Whisper base, tried in order until one works (the first that works is kept):
-// the compact 8-bit files hit a bug in this ONNX Runtime's "extended" graph optimisations
+// Ways to load Whisper base, tried in order until one works (the first that works is kept).
+// The graphics chip (WebGPU) is several times faster than the CPU, so it's tried first when the computer has one.
+// On the CPU, the compact 8-bit files hit a bug in this ONNX Runtime's "extended" graph optimisations
 // ("TransposeDQWeightsForMatMulNBits Missing required scale"), so optimise at the "basic" level instead;
 // failing that, no optimisations; last, a full-size decoder (bigger one-time download).
-const ATTEMPTS = [
-  { dtype: 'q8', session_options: { graphOptimizationLevel: 'basic' } },
-  { dtype: 'q8', session_options: { graphOptimizationLevel: 'disabled' } },
-  { dtype: { encoder_model: 'q8', decoder_model_merged: 'fp32' }, session_options: { graphOptimizationLevel: 'basic' } },
+const GPU_ATTEMPTS = [
+  { device: 'webgpu', dtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' }, label: 'graphics chip (WebGPU)' },
 ];
+const CPU_ATTEMPTS = [
+  { device: 'wasm', dtype: 'q8', session_options: { graphOptimizationLevel: 'basic' }, label: 'CPU' },
+  { device: 'wasm', dtype: 'q8', session_options: { graphOptimizationLevel: 'disabled' }, label: 'CPU' },
+  { device: 'wasm', dtype: { encoder_model: 'q8', decoder_model_merged: 'fp32' }, session_options: { graphOptimizationLevel: 'basic' }, label: 'CPU, full-size decoder' },
+];
+let usingGpu = false;
 
-async function load() {
+async function hasGpu() {
+  try { return !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { return false; }
+}
+
+async function load({ cpuOnly = false } = {}) {
   const files = {};
   const errors = [];
+  const attempts = !cpuOnly && await hasGpu() ? [...GPU_ATTEMPTS, ...CPU_ATTEMPTS] : CPU_ATTEMPTS;
   for (const model of MODELS) {
-    for (const attempt of ATTEMPTS) {
+    for (const { label, ...attempt } of attempts) {
       try {
         transcriber = await pipeline('automatic-speech-recognition', model, {
-          device: 'wasm',
           ...attempt,
           progress_callback: p => {
             if (p.status !== 'progress' || !p.total) return;
@@ -34,7 +43,8 @@ async function load() {
             postMessage({ type: 'progress', loaded: all.reduce((s, f) => s + f.loaded, 0), total: all.reduce((s, f) => s + f.total, 0) });
           },
         });
-        return `${model} (${JSON.stringify(attempt.dtype)}, ${attempt.session_options.graphOptimizationLevel})`;
+        usingGpu = attempt.device === 'webgpu';
+        return `Whisper base · ${label}`;
       } catch (err) {
         errors.push(err?.message || String(err));
         // A download problem won't be fixed by other settings: try the next publisher instead
@@ -43,6 +53,10 @@ async function load() {
     }
   }
   throw new Error(errors[errors.length - 1] || 'unknown error');
+}
+
+async function transcribe(data) {
+  return transcriber(data.audio, { language: data.language || null, task: 'transcribe', chunk_length_s: 30 });
 }
 
 // Messages are handled one at a time, so pieces are transcribed in order
@@ -55,7 +69,13 @@ self.onmessage = ({ data }) => {
         postMessage({ type: 'ready', model });
       } else if (data.type === 'chunk') {
         if (!transcriber) throw new Error('The transcriber is not loaded');
-        const out = await transcriber(data.audio, { language: data.language || null, task: 'transcribe', chunk_length_s: 30 });
+        let out;
+        try { out = await transcribe(data); }
+        catch (err) {
+          if (!usingGpu) throw err;
+          postMessage({ type: 'ready', model: await load({ cpuOnly: true }) });   // graphics chip failed: switch to the CPU
+          out = await transcribe(data);
+        }
         postMessage({ type: 'text', seq: data.seq, text: String(out.text || '').trim() });
       }
     } catch (err) {

@@ -5,10 +5,11 @@ import { pipeline, env } from './vendor/transformers.min.js';
 
 env.allowLocalModels = false;
 env.backends.onnx.wasm.wasmPaths = {
-  mjs: new URL('vendor/ort-wasm-simd-threaded.mjs', self.location).href,
-  wasm: new URL('vendor/ort-wasm-simd-threaded.wasm', self.location).href,
+  mjs: new URL('vendor/ort-wasm-simd-threaded.asyncify.mjs', self.location).href,
+  wasm: new URL('vendor/ort-wasm-simd-threaded.asyncify.wasm', self.location).href,
 };
-// Use several CPU cores: possible because the extension's pages are cross-origin isolated (manifest)
+// Several CPU cores need cross-origin isolation, but Chrome then refuses to hand tab audio to the
+// extension ("Error starting tab capture"), so the extension isn't isolated and this stays at 1
 const THREADS = self.crossOriginIsolated ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
 env.backends.onnx.wasm.numThreads = THREADS;
 // By default the engine's loader is re-imported from a temporary blob: address, which Chrome forbids
@@ -18,24 +19,33 @@ env.useWasmCache = false;
 const MODELS = ['onnx-community/whisper-base', 'Xenova/whisper-base'];
 let transcriber = null;
 
-// Ways to load Whisper base, tried in order until one works (the first that works is kept):
-// the compact 8-bit files hit a bug in this ONNX Runtime's "extended" graph optimisations
+// Ways to load Whisper base, tried in order until one works (the first that works is kept).
+// The graphics chip (WebGPU) is several times faster than the CPU, so it's tried first when the computer has one.
+// On the CPU, the compact 8-bit files hit a bug in this ONNX Runtime's "extended" graph optimisations
 // ("TransposeDQWeightsForMatMulNBits Missing required scale"), so optimise at the "basic" level instead;
 // failing that, no optimisations; last, a full-size decoder (bigger one-time download).
-const ATTEMPTS = [
-  { dtype: 'q8', session_options: { graphOptimizationLevel: 'basic' } },
-  { dtype: 'q8', session_options: { graphOptimizationLevel: 'disabled' } },
-  { dtype: { encoder_model: 'q8', decoder_model_merged: 'fp32' }, session_options: { graphOptimizationLevel: 'basic' } },
+const GPU_ATTEMPTS = [
+  { device: 'webgpu', dtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' }, label: 'graphics chip (WebGPU)' },
 ];
+const CPU_ATTEMPTS = [
+  { device: 'wasm', dtype: 'q8', session_options: { graphOptimizationLevel: 'basic' }, label: 'CPU' },
+  { device: 'wasm', dtype: 'q8', session_options: { graphOptimizationLevel: 'disabled' }, label: 'CPU' },
+  { device: 'wasm', dtype: { encoder_model: 'q8', decoder_model_merged: 'fp32' }, session_options: { graphOptimizationLevel: 'basic' }, label: 'CPU, full-size decoder' },
+];
+let usingGpu = false;
 
-async function load() {
+async function hasGpu() {
+  try { return !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { return false; }
+}
+
+async function load({ cpuOnly = false } = {}) {
   const files = {};
   const errors = [];
+  const attempts = !cpuOnly && await hasGpu() ? [...GPU_ATTEMPTS, ...CPU_ATTEMPTS] : CPU_ATTEMPTS;
   for (const model of MODELS) {
-    for (const attempt of ATTEMPTS) {
+    for (const { label, ...attempt } of attempts) {
       try {
         transcriber = await pipeline('automatic-speech-recognition', model, {
-          device: 'wasm',
           ...attempt,
           progress_callback: p => {
             if (p.status !== 'progress' || !p.total) return;
@@ -44,7 +54,8 @@ async function load() {
             postMessage({ type: 'progress', loaded: all.reduce((s, f) => s + f.loaded, 0), total: all.reduce((s, f) => s + f.total, 0) });
           },
         });
-        return `Whisper base · ${THREADS} CPU core${THREADS > 1 ? 's' : ''}${attempt.dtype === 'q8' ? '' : ' · full-size decoder'}`;
+        usingGpu = attempt.device === 'webgpu';
+        return `Whisper base · ${label}`;
       } catch (err) {
         errors.push(err?.message || String(err));
         // A download problem won't be fixed by other settings: try the next publisher instead
@@ -55,6 +66,10 @@ async function load() {
   throw new Error(errors[errors.length - 1] || 'unknown error');
 }
 
+async function transcribe(data) {
+  return transcriber(data.audio, { language: data.language || null, task: 'transcribe', chunk_length_s: 30 });
+}
+
 let queue = Promise.resolve();
 self.onmessage = ({ data }) => {
   queue = queue.then(async () => {
@@ -62,7 +77,13 @@ self.onmessage = ({ data }) => {
       if (data.type === 'load') postMessage({ type: 'ready', model: await load() });
       else if (data.type === 'chunk') {
         const t0 = performance.now();
-        const out = await transcriber(data.audio, { language: data.language || null, task: 'transcribe', chunk_length_s: 30 });
+        let out;
+        try { out = await transcribe(data); }
+        catch (err) {
+          if (!usingGpu) throw err;
+          postMessage({ type: 'ready', model: await load({ cpuOnly: true }) });   // graphics chip failed: switch to the CPU
+          out = await transcribe(data);
+        }
         postMessage({ type: 'text', seq: data.seq, text: String(out.text || '').trim(), ms: performance.now() - t0 });
       }
     } catch (err) {
