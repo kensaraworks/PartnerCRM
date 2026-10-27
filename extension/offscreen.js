@@ -32,7 +32,8 @@ function getWorker() {
   worker.onmessage = ({ data: m }) => {
     const st = worker.state;
     if (m.type === 'progress') st.progress = m;
-    if (m.type === 'ready') { st.ready = true; st.queue.splice(0).forEach(msg => worker.postMessage(msg, [msg.audio.buffer])); }
+    if (m.type === 'ready') { st.ready = true; st.model = m.model; st.queue.splice(0).forEach(msg => worker.postMessage(msg, [msg.audio.buffer])); }
+    if (m.type === 'text' && m.ms) st.avgMs = st.avgMs ? st.avgMs * 0.7 + m.ms * 0.3 : m.ms;   // recent speed, for "time left"
     if (m.type === 'error' && m.during === 'load') st.error = `Could not load Whisper: ${m.message}`;
     if (!rec) return;
     if (m.type === 'text') {
@@ -131,6 +132,8 @@ function status() {
     words: transcript().split(/\s+/).filter(Boolean).length,
     last: rec.parts.filter(Boolean).slice(-1)[0] || '',
     pending: rec.pending,
+    secondsLeft: st.avgMs && rec.pending > 0 ? Math.round(rec.pending * st.avgMs / 1000) : null,
+    model: st.model || null,
     ready: !!st.ready,
     progress: st.progress,
     error: st.error || rec.micError || null,

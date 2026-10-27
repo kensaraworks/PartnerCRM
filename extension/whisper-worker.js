@@ -8,7 +8,9 @@ env.backends.onnx.wasm.wasmPaths = {
   mjs: new URL('vendor/ort-wasm-simd-threaded.mjs', self.location).href,
   wasm: new URL('vendor/ort-wasm-simd-threaded.wasm', self.location).href,
 };
-env.backends.onnx.wasm.numThreads = 1;
+// Use several CPU cores: possible because the extension's pages are cross-origin isolated (manifest)
+const THREADS = self.crossOriginIsolated ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+env.backends.onnx.wasm.numThreads = THREADS;
 // By default the engine's loader is re-imported from a temporary blob: address, which Chrome forbids
 // in extensions ("no available backend found"). Load it straight from the extension's files instead.
 env.useWasmCache = false;
@@ -42,7 +44,7 @@ async function load() {
             postMessage({ type: 'progress', loaded: all.reduce((s, f) => s + f.loaded, 0), total: all.reduce((s, f) => s + f.total, 0) });
           },
         });
-        return `${model} (${JSON.stringify(attempt.dtype)}, ${attempt.session_options.graphOptimizationLevel})`;
+        return `Whisper base · ${THREADS} CPU core${THREADS > 1 ? 's' : ''}${attempt.dtype === 'q8' ? '' : ' · full-size decoder'}`;
       } catch (err) {
         errors.push(err?.message || String(err));
         // A download problem won't be fixed by other settings: try the next publisher instead
@@ -59,8 +61,9 @@ self.onmessage = ({ data }) => {
     try {
       if (data.type === 'load') postMessage({ type: 'ready', model: await load() });
       else if (data.type === 'chunk') {
+        const t0 = performance.now();
         const out = await transcriber(data.audio, { language: data.language || null, task: 'transcribe', chunk_length_s: 30 });
-        postMessage({ type: 'text', seq: data.seq, text: String(out.text || '').trim() });
+        postMessage({ type: 'text', seq: data.seq, text: String(out.text || '').trim(), ms: performance.now() - t0 });
       }
     } catch (err) {
       postMessage({ type: 'error', seq: data.seq, during: data.type, message: err?.message || String(err) });

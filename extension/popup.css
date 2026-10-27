@@ -16,3 +16,4 @@ button.rec { background: var(--red); border-color: var(--red); color: #fff; font
 @keyframes pulse { 50% { opacity: .25; } }
 .last { background: var(--bg2); border-radius: 6px; padding: 8px; font-size: 13px; color: var(--muted); max-height: 80px; overflow: hidden; }
 a { color: var(--accent); }
+.small { font-size: 12px; }
