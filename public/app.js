@@ -488,7 +488,7 @@ function eventItemHtml(ev, { compact = false } = {}) {
         <span title="${esc(ev.email_subject ? `From email: ${ev.email_subject}` : '')}">${ev.source === 'invite' ? 'Calendar invite' : 'Found in email'}</span>
       </div>
     </div>
-    <div class="ev-actions">${join}${compact ? '' : logged}${compact ? '' : dismiss}</div>
+    <div class="ev-actions">${join}${!ev.logged_meeting_id && ev.status !== 'cancelled' && state !== 'past' ? `<button class="btn small rec-btn" data-record-event="${esc(ev.id)}" title="Transcribe this meeting on this computer">● Record</button>` : ''}${compact ? '' : logged}${compact ? '' : dismiss}</div>
   </li>`;
 }
 
@@ -746,7 +746,7 @@ function addProspectFromEvent(ev) {
   }, saved => updateEvent(ev.id, { partner_id: saved.id, partner_locked: true }));
 }
 
-function logMeetingFromEvent(ev) {
+function logMeetingFromEvent(ev, extra = {}) {
   const s = new Date(ev.starts_at);
   openForm('meetings', null, {
     date: evDate(ev),
@@ -755,7 +755,240 @@ function logMeetingFromEvent(ev) {
     mode: ev.meeting_link ? 'Online' : '',
     agenda: ev.title || ev.email_subject || '',
     partner_attendees: ev.attendees || '',
+    ...extra,
   }, saved => updateEvent(ev.id, { logged_meeting_id: saved.id, ...(ev.partner_id ? {} : { partner_id: saved.partner_id, partner_locked: true }) }));
+}
+
+// ---------- meeting recorder: Whisper in the browser, no bot joins the call ----------
+// Captures the meeting's sound (a shared tab or screen, with audio) plus this computer's microphone,
+// and transcribes it here with Whisper base (public/recorder-worker.js). Audio is never uploaded or kept;
+// only the transcript text goes into Quick notes, where Organise notes (Gemini) files it on Stop.
+const REC_CHUNK_S = 30;                 // Whisper works on 30-second windows
+const REC_RATE = 16000;                 // Whisper expects 16 kHz mono
+const REC_SILENCE_RMS = 0.004;          // quieter than this: nothing said, skip (Whisper invents words on silence)
+const REC_SAVED_KEY = 'crm-recording-transcript';
+const REC = { status: 'idle' };         // idle | starting | recording | finishing
+const canRecordMeetings = !!navigator.mediaDevices?.getDisplayMedia && !matchMedia('(pointer: coarse)').matches;
+document.body.classList.toggle('no-capture', !canRecordMeetings);
+
+const fmtClock = s => `${Math.floor(s / 60)}:${pad(Math.floor(s % 60))}`;
+const recTranscript = () => REC.parts.filter(Boolean).join('\n');
+
+function saveRecDraft() {
+  try { localStorage.setItem(REC_SAVED_KEY, JSON.stringify({ at: REC.startedAt, eventId: REC.event?.id || null, text: recTranscript() })); } catch { /* ignore */ }
+}
+
+/** Averages input samples into 16 kHz mono (meeting audio is usually 48 kHz). */
+function resampleTo16k(input, fromRate) {
+  if (fromRate === REC_RATE) return input;
+  const ratio = fromRate / REC_RATE, out = new Float32Array(Math.floor(input.length / ratio));
+  for (let i = 0; i < out.length; i++) {
+    const a = Math.floor(i * ratio), b = Math.min(input.length, Math.floor((i + 1) * ratio));
+    let s = 0;
+    for (let j = a; j < b; j++) s += input[j];
+    out[i] = s / Math.max(1, b - a);
+  }
+  return out;
+}
+const rms = a => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * a[i]; return Math.sqrt(s / Math.max(1, a.length)); };
+
+// Stand-in for the Whisper worker in the demo preview (npm run dev:mock), which has no internet model
+function demoTranscriber() {
+  const lines = ['Thanks for joining. Today we wanted to discuss the SOC 2 referral partnership.', 'They will send their partner deck by Friday.',
+    'I will share our pricing sheet next week.', 'The conclusion is we start a referral pilot in November.', 'Priya mentioned Acme Labs needs ISO 27001 help.'];
+  const w = { onmessage: null, postMessage(msg) {
+    setTimeout(() => {
+      if (msg.type === 'load') { w.onmessage({ data: { type: 'progress', loaded: 75, total: 75 } }); w.onmessage({ data: { type: 'ready', model: 'demo' } }); }
+      if (msg.type === 'chunk') w.onmessage({ data: { type: 'text', seq: msg.seq, text: lines[msg.seq % lines.length] } });
+    }, 300);
+  }, terminate() {} };
+  return w;
+}
+
+async function startRecording(ev = null) {
+  if (REC.status !== 'idle') { toast('A recording is already running.', true); return; }
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    toast('Recording needs Chrome or Edge on a computer. Phones cannot capture another app\'s sound.', true);
+    return;
+  }
+  if (!confirm('Record and transcribe this meeting on this computer?\n\n'
+    + '• Tell the other participants you are taking AI notes.\n'
+    + '• Next, choose what to share: the meeting\'s browser tab (Google Meet), or "Entire screen" for the Teams or Zoom app, and tick "Share audio".\n'
+    + '• Headphones give the cleanest transcript.\n\n'
+    + 'Audio stays on this computer; only the text is saved.')) return;
+
+  Object.assign(REC, { status: 'starting', event: ev, parts: [], seq: 0, pending: 0, buffers: [], buffered: 0, ready: false, queue: [], language: REC.language || '', progress: null, error: null, model: null });
+  drawRecorder();
+  try {
+    REC.display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true, systemAudio: 'include', selfBrowserSurface: 'exclude' });
+  } catch {
+    REC.status = 'idle'; drawRecorder(); return;   // the person cancelled the share picker
+  }
+  if (!REC.display.getAudioTracks().length) {
+    REC.display.getTracks().forEach(t => t.stop());
+    REC.status = 'idle'; drawRecorder();
+    toast('No meeting sound was shared. Start again and tick "Share tab audio" or "Share system audio".', true);
+    return;
+  }
+  try {
+    REC.mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch {
+    REC.mic = null;
+    toast('Microphone not available: only the other participants will be transcribed.', true);
+  }
+
+  // Mix both into one mono stream and tap the raw samples
+  REC.ctx = new AudioContext();
+  const mix = REC.ctx.createGain();
+  REC.ctx.createMediaStreamSource(new MediaStream(REC.display.getAudioTracks())).connect(mix);
+  if (REC.mic) REC.ctx.createMediaStreamSource(REC.mic).connect(mix);
+  const tap = `registerProcessor('tap', class extends AudioWorkletProcessor {
+    process(inputs) { const ch = inputs[0]; if (ch && ch[0]) { const m = new Float32Array(ch[0].length);
+      for (const c of ch) for (let i = 0; i < m.length; i++) m[i] += c[i] / ch.length; this.port.postMessage(m, [m.buffer]); } return true; } });`;
+  await REC.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([tap], { type: 'text/javascript' })));
+  const node = new AudioWorkletNode(REC.ctx, 'tap');
+  node.port.onmessage = e => onRecordedSamples(e.data);
+  mix.connect(node);
+  REC.display.getTracks().forEach(t => t.addEventListener('ended', () => stopRecording()));   // "Stop sharing" in the browser
+
+  REC.worker = CFG.mock ? demoTranscriber() : new Worker('/recorder-worker.js', { type: 'module' });
+  REC.worker.onmessage = e => onTranscriberMessage(e.data);
+  REC.worker.postMessage({ type: 'load' });
+  REC.startedAt = Date.now();
+  REC.status = 'recording';
+  REC.timer = setInterval(drawRecorder, 1000);
+  window.addEventListener('beforeunload', warnWhileRecording);
+  drawRecorder();
+}
+
+function warnWhileRecording(e) { if (REC.status === 'recording' || REC.status === 'finishing') { e.preventDefault(); e.returnValue = ''; } }
+
+function onRecordedSamples(samples) {
+  if (REC.status !== 'recording') return;
+  REC.buffers.push(samples);
+  REC.buffered += samples.length;
+  if (REC.buffered >= REC_CHUNK_S * REC.ctx.sampleRate) flushRecordedChunk();
+}
+
+function flushRecordedChunk() {
+  if (!REC.buffered) return;
+  const all = new Float32Array(REC.buffered);
+  let o = 0;
+  for (const b of REC.buffers) { all.set(b, o); o += b.length; }
+  REC.buffers = []; REC.buffered = 0;
+  const audio = resampleTo16k(all, REC.ctx.sampleRate);
+  const seq = REC.seq++;
+  if (audio.length < REC_RATE || rms(audio) < REC_SILENCE_RMS) return;   // under a second, or silence
+  REC.pending++;
+  const msg = { type: 'chunk', seq, audio, language: REC.language || null };
+  if (REC.ready) REC.worker.postMessage(msg, [audio.buffer]); else REC.queue.push(msg);
+  drawRecorder();
+}
+
+function onTranscriberMessage(m) {
+  if (m.type === 'progress') REC.progress = m;
+  if (m.type === 'ready') {
+    REC.ready = true; REC.model = m.model;
+    REC.queue.splice(0).forEach(msg => REC.worker.postMessage(msg, [msg.audio.buffer]));
+  }
+  if (m.type === 'text') {
+    REC.pending--;
+    if (m.text) REC.parts[m.seq] = `[${fmtClock(m.seq * REC_CHUNK_S)}] ${m.text}`;
+    saveRecDraft();
+  }
+  if (m.type === 'error') {
+    if (m.during === 'load') { REC.error = `Could not load the transcriber: ${m.message}. Check the internet connection for the first download.`; toast(REC.error, true); }
+    else REC.pending--;
+  }
+  drawRecorder();
+  if (REC.status === 'finishing' && (REC.pending <= 0 || REC.error)) finishRecording();
+}
+
+function stopRecording() {
+  if (REC.status !== 'recording') return;
+  flushRecordedChunk();
+  REC.status = 'finishing';
+  REC.display?.getTracks().forEach(t => t.stop());
+  REC.mic?.getTracks().forEach(t => t.stop());
+  REC.ctx?.close();
+  drawRecorder();
+  if (REC.pending <= 0 || REC.error) finishRecording();
+}
+
+function finishRecording() {
+  if (REC.status !== 'finishing') return;
+  clearInterval(REC.timer);
+  REC.worker?.terminate();
+  window.removeEventListener('beforeunload', warnWhileRecording);
+  const mins = Math.max(1, Math.round((Date.now() - REC.startedAt) / 60000));
+  const text = recTranscript();
+  const ev = REC.event;
+  REC.status = 'idle';
+  drawRecorder();
+  if (!text) { toast('Nothing was transcribed. Was the meeting sound shared, and did anyone speak?', true); return; }
+  openRecordedTranscript(`Transcript (recorded in the CRM, ${mins} min):\n${text}`, ev, new Date(REC.startedAt));
+}
+
+/**
+ * Opens Log meeting with the transcript in Quick notes and organises it straight away.
+ * The backup copy is kept until the meeting is saved, so closing the form loses nothing.
+ */
+function openRecordedTranscript(notes, ev, started) {
+  if (ev) logMeetingFromEvent(ev, { notes });
+  else openForm('meetings', null, { notes, date: localDateStr(started), time: fmtTime(started), mode: 'Online' });
+  if (formCtx) formCtx.fromRecording = true;
+  drawRecorder();
+  if ($('#in-partner_id')?.value) organiseNotes();
+  else setNotesStatus('Pick the partner or prospect, then press Organise notes.');
+}
+
+function cancelRecording() {
+  if (!confirm('Discard this recording and its transcript?')) return;
+  REC.status = 'finishing';
+  REC.display?.getTracks().forEach(t => t.stop());
+  REC.mic?.getTracks().forEach(t => t.stop());
+  REC.ctx?.close();
+  clearInterval(REC.timer);
+  REC.worker?.terminate();
+  window.removeEventListener('beforeunload', warnWhileRecording);
+  REC.status = 'idle';
+  try { localStorage.removeItem(REC_SAVED_KEY); } catch { /* ignore */ }
+  drawRecorder();
+}
+
+// Floating bar shown on every page while recording, or when an interrupted recording left a transcript
+function drawRecorder() {
+  const box = $('#recorder');
+  if (!box) return;
+  let saved = null;
+  if (REC.status === 'idle' && !$('#modal').open) { try { saved = JSON.parse(localStorage.getItem(REC_SAVED_KEY) || 'null'); } catch { saved = null; } }
+  if (REC.status === 'idle' && !saved?.text) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  if (REC.status === 'idle') {
+    box.innerHTML = `<div class="rec-line"><strong>Unsaved transcript</strong> from a recording that was interrupted.</div>
+      <div class="rec-actions"><button class="btn small primary" id="rec-recover">Log it</button><button class="btn small" id="rec-discard">Discard</button></div>`;
+    $('#rec-recover').onclick = () => openRecordedTranscript(`Transcript (recovered):\n${saved.text}`, DB.events.find(e => e.id === saved.eventId) || null, new Date(saved.at || Date.now()));
+    $('#rec-discard').onclick = () => { try { localStorage.removeItem(REC_SAVED_KEY); } catch { /* ignore */ } drawRecorder(); };
+    return;
+  }
+  const elapsed = REC.startedAt ? (Date.now() - REC.startedAt) / 1000 : 0;
+  const words = recTranscript().split(/\s+/).filter(Boolean).length;
+  const last = REC.parts.filter(Boolean).slice(-1)[0] || '';
+  const loading = !REC.ready && !REC.error && REC.progress?.total
+    ? `Getting the transcriber ready (one-time download): ${Math.round(100 * REC.progress.loaded / REC.progress.total)}%`
+    : !REC.ready && !REC.error ? 'Getting the transcriber ready…' : '';
+  const behind = REC.pending > 1 ? ` · ${REC.pending} pieces waiting` : '';
+  const title = REC.status === 'starting' ? 'Starting…' : REC.status === 'finishing' ? `Finishing the transcript${REC.pending > 0 ? ` (${REC.pending} left)` : ''}…` : `Recording ${fmtClock(elapsed)}`;
+  box.innerHTML = `
+    <div class="rec-line"><span class="rec-dot ${REC.status === 'recording' ? 'on' : ''}"></span><strong>${esc(title)}</strong>
+      <span class="hint">${esc(REC.error || loading || `${words} words${behind}`)}${REC.event ? ` · ${esc(REC.event.title || '')}` : ''}</span></div>
+    ${last ? `<div class="rec-last">${esc(last.slice(-160))}</div>` : ''}
+    ${REC.status === 'recording' ? `<div class="rec-actions">
+      <select id="rec-lang" aria-label="Language spoken"><option value="">Language: auto</option><option value="english">English</option><option value="hindi">Hindi</option></select>
+      <button class="btn small primary" id="rec-stop">Stop &amp; log</button><button class="btn small" id="rec-cancel">Discard</button></div>` : ''}`;
+  if ($('#rec-lang')) { $('#rec-lang').value = REC.language || ''; $('#rec-lang').onchange = e => { REC.language = e.target.value; }; }
+  if ($('#rec-stop')) $('#rec-stop').onclick = stopRecording;
+  if ($('#rec-cancel')) $('#rec-cancel').onclick = cancelRecording;
 }
 
 function renderList(ent, params) {
@@ -1343,7 +1576,7 @@ function toggleDictation() {
   btn.setAttribute('aria-pressed', 'true');
   setNotesStatus('Listening… speak naturally, then press Stop.');
 }
-$('#modal').addEventListener('close', () => dictation?.stop());
+$('#modal').addEventListener('close', () => { dictation?.stop(); drawRecorder(); });
 
 let TEAM = [];
 
@@ -1449,7 +1682,7 @@ async function createFromNotes(meeting, review) {
 $('#modal-form').addEventListener('submit', async e => {
   e.preventDefault();
   if (!formCtx) return;
-  const { ent, id, afterSave } = formCtx;
+  const { ent, id, afterSave, fromRecording } = formCtx;
   const cfg = SCHEMA[ent];
   const data = {};
   let firstInvalid = null;
@@ -1472,6 +1705,7 @@ $('#modal-form').addEventListener('submit', async e => {
   const saved = await saveRecord(ent, id, data);
   $('#modal-save').disabled = false;
   if (saved) {
+    if (fromRecording) { try { localStorage.removeItem(REC_SAVED_KEY); } catch { /* ignore */ } }
     $('#modal').close();
     if (review && (review.actions.length || review.prospects.length)) await createFromNotes(saved, review);
     if (afterSave) afterSave(saved);
@@ -1559,6 +1793,8 @@ document.addEventListener('click', e => {
     if (add) openForm(add.dataset.add, null, JSON.parse(add.dataset.prefill || '{}'));
     const quick = t.closest('[data-quick]');
     if (quick) openForm(quick.dataset.quick);
+    const rec = t.closest('[data-record-event], #rec-start');
+    if (rec) startRecording(rec.dataset.recordEvent ? DB.events.find(ev => ev.id === rec.dataset.recordEvent) : null);
     const logEv = t.closest('[data-log-event]');
     if (logEv) logMeetingFromEvent(DB.events.find(ev => ev.id === logEv.dataset.logEvent));
     const dismiss = t.closest('[data-dismiss-event]');
@@ -1640,6 +1876,7 @@ async function boot() {
   $('#shell').hidden = false;
   await registerServiceWorker();
   refreshPushSubscription();
+  drawRecorder();
   await route();
 }
 
