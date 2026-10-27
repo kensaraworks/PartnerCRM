@@ -8,26 +8,41 @@ env.allowLocalModels = false;   // models come from the Hugging Face hub, cached
 const MODELS = ['onnx-community/whisper-base', 'Xenova/whisper-base'];   // same model, two publishers
 let transcriber = null;
 
+// Ways to load Whisper base, tried in order until one works (the first that works is kept):
+// the compact 8-bit files hit a bug in this ONNX Runtime's "extended" graph optimisations
+// ("TransposeDQWeightsForMatMulNBits Missing required scale"), so optimise at the "basic" level instead;
+// failing that, no optimisations; last, a full-size decoder (bigger one-time download).
+const ATTEMPTS = [
+  { dtype: 'q8', session_options: { graphOptimizationLevel: 'basic' } },
+  { dtype: 'q8', session_options: { graphOptimizationLevel: 'disabled' } },
+  { dtype: { encoder_model: 'q8', decoder_model_merged: 'fp32' }, session_options: { graphOptimizationLevel: 'basic' } },
+];
+
 async function load() {
   const files = {};
-  let lastError;
+  const errors = [];
   for (const model of MODELS) {
-    try {
-      transcriber = await pipeline('automatic-speech-recognition', model, {
-        device: 'wasm',
-        dtype: 'q8',   // compact 8-bit files: about 75 MB for whisper-base
-        progress_callback: p => {
-          if (p.status !== 'progress' || !p.total) return;
-          files[p.file] = { loaded: p.loaded, total: p.total };
-          const all = Object.values(files);
-          const loaded = all.reduce((s, f) => s + f.loaded, 0), total = all.reduce((s, f) => s + f.total, 0);
-          postMessage({ type: 'progress', loaded, total });
-        },
-      });
-      return model;
-    } catch (err) { lastError = err; }
+    for (const attempt of ATTEMPTS) {
+      try {
+        transcriber = await pipeline('automatic-speech-recognition', model, {
+          device: 'wasm',
+          ...attempt,
+          progress_callback: p => {
+            if (p.status !== 'progress' || !p.total) return;
+            files[p.file] = { loaded: p.loaded, total: p.total };
+            const all = Object.values(files);
+            postMessage({ type: 'progress', loaded: all.reduce((s, f) => s + f.loaded, 0), total: all.reduce((s, f) => s + f.total, 0) });
+          },
+        });
+        return `${model} (${JSON.stringify(attempt.dtype)}, ${attempt.session_options.graphOptimizationLevel})`;
+      } catch (err) {
+        errors.push(err?.message || String(err));
+        // A download problem won't be fixed by other settings: try the next publisher instead
+        if (/fetch|network|404|Could not locate/i.test(errors[errors.length - 1])) break;
+      }
+    }
   }
-  throw lastError;
+  throw new Error(errors[errors.length - 1] || 'unknown error');
 }
 
 // Messages are handled one at a time, so pieces are transcribed in order
