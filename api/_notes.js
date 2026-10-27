@@ -1,7 +1,7 @@
 // Turning a meeting's quick notes (typed or spoken) into meeting fields, action items and new prospects.
 // Pure functions, so they can be tested without calling the AI (see tests/notes.test.js).
 
-const MAX_NOTES = 20000;
+const MAX_NOTES = 80000;   // about 90 minutes of recorded transcript
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 function buildPrompt({ notes, meeting = {}, lists = {}, team = [], me = '', companies = [] }) {

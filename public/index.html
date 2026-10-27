@@ -56,11 +56,13 @@
         <button class="icon-btn menu-btn" id="menu-btn" aria-label="Menu">☰</button>
         <h1 class="topbar-title" id="page-title"></h1>
         <div class="topbar-actions">
+          <button class="btn rec-btn rec-top" id="rec-start" title="Transcribe a meeting on this computer (no bot joins)">● Record</button>
           <button class="btn" data-quick="meetings" aria-label="Log meeting"><span class="lbl-long">Log meeting</span><span class="lbl-short">+ Meeting</span></button>
           <button class="btn primary" data-quick="actions" aria-label="New action item"><span class="lbl-long">New action item</span><span class="lbl-short">+ Action</span></button>
         </div>
       </header>
       <main id="view" class="view"></main>
+      <div class="recorder" id="recorder" hidden aria-live="polite"></div>
     </div>
   </div>
 

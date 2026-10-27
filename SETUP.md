@@ -118,7 +118,19 @@ Setup (once):
    The reply contains `"secret": "whsec_…"`: add it in Vercel as `FATHOM_WEBHOOK_SECRET` and **redeploy again**.
 4. Record a short test meeting with Fathom and check **Lists & Data → Fathom**.
 
-## How the Schedule is built
+## 6. Recording meetings yourself (no bot)
+
+**● Record** (top bar, or next to any upcoming meeting in the Schedule) transcribes a meeting on your own computer. Nothing joins the call, so there's no "allow to join" for the host. Works for Google Meet, Teams and Zoom, in **Chrome or Edge on a computer** (phones can't capture another app's sound, so the button is hidden there).
+
+1. Press **● Record**, confirm, then choose what to share: the meeting's **browser tab** (Google Meet, or Teams/Zoom in the browser), or **Entire screen** for the Teams or Zoom desktop app. Tick **Share audio** / **Share system audio**. Your microphone is added for your own voice. Headphones give the cleanest transcript.
+2. A bar at the bottom right shows the time and the transcript as it arrives (about 30 seconds behind). You can keep using the CRM.
+3. **Stop & log** opens Log meeting with the transcript in Quick notes and runs **Organise notes**: check it and Save.
+
+How it works: OpenAI's Whisper (base) runs **inside the browser** on your computer. The first recording downloads the model once (about 75 MB, from Hugging Face) and the browser keeps it. **The audio never leaves your computer and is not stored**; only the transcript text is saved with the meeting, and Organise notes sends that text to Gemini (`GEMINI_API_KEY` in Vercel, as in section 4). If the page is closed by accident, the transcript so far is offered again (**Log it**) the next time you open the CRM.
+
+Tell the other participants you are taking AI notes: recording a call without telling them can be against the law in some places and against the meeting platform's or the partner's terms.
+
+
 
 - The crawler signs in to Hostinger over **IMAP** with read-only access. It never marks mail as read, moves it or deletes it.
 - It reads **Inbox and Sent**. The Sent folder is found automatically, so invites and meeting emails you send are picked up too, and a partner is recognised from the To/Cc addresses. An invite in both folders is saved once.
