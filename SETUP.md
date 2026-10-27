@@ -132,9 +132,9 @@ Tell the other participants you are taking AI notes: recording a call without te
 
 
 
-## 7. Partner CRM Recorder extension (Google Meet, one click)
+## 7. Partner CRM Recorder extension (Meet, Teams web, Zoom web: one click)
 
-For Meet calls in the browser, the **Partner CRM Recorder** Chrome extension records with one click on the Meet tab: no bot, no screen picker. It captures the Meet tab and your microphone, transcribes on your computer with Whisper, and opens **Log meeting** in the CRM, organised and linked to the Schedule entry. Install and use: see `extension/README.md` (about 5 minutes, once per computer). For the Teams or Zoom desktop apps, use **● Record** in the CRM (section 6).
+For calls in the browser (Google Meet, Teams on the web, Zoom's web client), the **Partner CRM Recorder** Chrome extension records with one click on the meeting tab: no bot, no screen picker. It captures the meeting tab and your microphone, transcribes on your computer with Whisper, and opens **Log meeting** in the CRM, organised and linked to the Schedule entry. Install and use: see `extension/README.md` (about 5 minutes, once per computer). For the Teams or Zoom desktop apps, use **● Record** in the CRM (section 6).
 
 ## How the Schedule is built
 

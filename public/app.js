@@ -813,7 +813,8 @@ async function startRecording(ev = null) {
   }
   if (!confirm('Record and transcribe this meeting on this computer?\n\n'
     + '• Tell the other participants you are taking AI notes.\n'
-    + '• Next, choose what to share: the meeting\'s browser tab (Google Meet), or "Entire screen" for the Teams or Zoom app, and tick "Share audio".\n'
+    + '• Next, choose what to share: the meeting\'s browser tab (Meet, or Teams/Zoom on the web), or "Entire screen" for the Teams or Zoom app, and tick "Share audio".\n'
+    + '• For browser calls, the Partner CRM Recorder extension does this in one click, without this step.\n'
     + '• Headphones give the cleanest transcript.\n\n'
     + 'Audio stays on this computer; only the text is saved.')) return;
 
@@ -943,15 +944,22 @@ function openRecordedTranscript(notes, ev, started) {
 }
 
 // Transcripts from the Partner CRM Recorder extension (extension/), handed over by its bridge script
-const meetCode = url => (String(url || '').match(/meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3})/i) || [])[1]?.toLowerCase() || null;
+// Same call? Google Meet code, or Zoom meeting number. (Teams web addresses carry no stable meeting id.)
+function meetingKey(url) {
+  const s = String(url || '');
+  const meet = s.match(/meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3})/i);
+  if (meet) return `meet:${meet[1].toLowerCase()}`;
+  const zoom = s.match(/zoom\.us\/(?:j|wc(?:\/join)?)\/(\d{9,11})/i);
+  return zoom ? `zoom:${zoom[1]}` : null;
+}
 window.addEventListener('message', e => {
   if (e.source !== window || e.data?.source !== 'partner-crm-recorder' || e.data.type !== 'transcript') return;
   const t = e.data.transcript || {};
   if (!t.text || $('#shell').hidden || $('#modal').open) return;   // signed in, one at a time; the extension offers it again later
   const started = new Date(t.startedAt || Date.now());
-  // The Schedule entry for this call: same Meet link, else the nearest meeting within an hour
-  const code = meetCode(t.url);
-  const ev = (code && DB.events.find(x => meetCode(x.meeting_link) === code && !x.logged_meeting_id))
+  // The Schedule entry for this call: same Meet or Zoom link, else the nearest meeting within an hour
+  const key = meetingKey(t.url);
+  const ev = (key && DB.events.find(x => meetingKey(x.meeting_link) === key && !x.logged_meeting_id))
     || DB.events.filter(x => !x.logged_meeting_id && x.status !== 'cancelled' && x.status !== 'dismissed' && Math.abs(new Date(x.starts_at) - started) < 3600e3)
       .sort((a, b) => Math.abs(new Date(a.starts_at) - started) - Math.abs(new Date(b.starts_at) - started))[0]
     || null;
