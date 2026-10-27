@@ -1,0 +1,18 @@
+:root { --text: #1c1c1e; --muted: #6e6c66; --border: #e4e2dc; --accent: #1f3a5f; --red: #a3322b; --red-bg: #fbeeed; --bg2: #f8f7f4; }
+body { width: 320px; margin: 0; font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; color: var(--text); }
+header { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+header img { width: 20px; height: 20px; }
+main { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+p { margin: 0; }
+.muted { color: var(--muted); font-size: 13px; }
+.error { color: var(--red); font-size: 13px; }
+button, select { font: inherit; border-radius: 6px; padding: 8px 12px; cursor: pointer; border: 1px solid #d3d0c8; background: #fff; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.rec { background: var(--red); border-color: var(--red); color: #fff; font-weight: 600; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.row > button { flex: 1; }
+.timer { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); animation: pulse 1.2s infinite; }
+@keyframes pulse { 50% { opacity: .25; } }
+.last { background: var(--bg2); border-radius: 6px; padding: 8px; font-size: 13px; color: var(--muted); max-height: 80px; overflow: hidden; }
+a { color: var(--accent); }

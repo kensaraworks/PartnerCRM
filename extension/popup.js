@@ -1,0 +1,61 @@
+// Popup: Record this Meet tab, see progress, Stop & log, Discard.
+const $ = s => document.querySelector(s);
+const send = msg => chrome.runtime.sendMessage(msg);
+const pad = n => String(n).padStart(2, '0');
+const clock = s => `${Math.floor(s / 60)}:${pad(Math.floor(s % 60))}`;
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+let timer = null;
+
+async function micAllowed() {
+  try { return (await navigator.permissions.query({ name: 'microphone' })).state === 'granted'; } catch { return false; }
+}
+
+async function draw() {
+  const st = await send({ type: 'status' });
+  const { draft } = await chrome.storage.local.get('draft');
+  const { count } = await send({ type: 'pending-count' });
+  const main = $('#main');
+
+  if (st.status === 'recording' || st.status === 'finishing') {
+    const loading = !st.ready && !st.error
+      ? (st.progress?.total ? `Getting Whisper ready (one-time download): ${Math.round(100 * st.progress.loaded / st.progress.total)}%` : 'Getting Whisper ready…') : '';
+    main.innerHTML = `
+      <div class="timer">${st.status === 'recording' ? '<span class="dot"></span>' : ''}${st.status === 'recording' ? `Recording ${clock(st.elapsed)}` : `Finishing… ${st.pending > 0 ? `(${st.pending} left)` : ''}`}</div>
+      <p class="muted">${esc(st.title || '')}</p>
+      ${st.error ? `<p class="error">${esc(st.error)}</p>` : ''}
+      <p class="muted">${esc(loading || `${st.words} words${st.pending > 1 ? ` · ${st.pending} pieces waiting` : ''}`)}</p>
+      ${st.last ? `<div class="last">${esc(st.last.slice(-200))}</div>` : ''}
+      ${st.status === 'recording' ? `
+        <select id="lang" aria-label="Language spoken"><option value="">Language: auto</option><option value="english">English</option><option value="hindi">Hindi</option></select>
+        <div class="row"><button class="primary" id="stop">Stop &amp; log</button><button id="discard">Discard</button></div>` : ''}`;
+    if ($('#lang')) { $('#lang').value = st.language || ''; $('#lang').onchange = e => send({ type: 'language', language: e.target.value }); }
+    if ($('#stop')) $('#stop').onclick = async () => { await send({ type: 'stop' }); draw(); };
+    if ($('#discard')) $('#discard').onclick = async () => { if (confirm('Discard this recording?')) { await send({ type: 'discard' }); draw(); } };
+    clearTimeout(timer); timer = setTimeout(draw, 1000);
+    return;
+  }
+
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const onMeet = /^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(tab?.url || '');
+  const mic = await micAllowed();
+  main.innerHTML = `
+    ${count ? `<p>${count} transcript${count > 1 ? 's' : ''} waiting for the CRM. <a href="#" id="send">Send to CRM</a></p>` : ''}
+    ${draft?.text ? `<p class="error">A recording was interrupted. <a href="#" id="recover">Send what was transcribed</a></p>` : ''}
+    ${st.error ? `<p class="error">${esc(st.error)}</p>` : ''}
+    ${!mic ? '<p class="muted">Your microphone isn\'t allowed yet, so only the others would be transcribed. <a href="#" id="allow">Allow microphone</a> (once)</p>' : ''}
+    ${onMeet ? `
+      <p class="muted">Records this Meet tab and your microphone, and transcribes them on this computer. Tell the others you're taking AI notes.</p>
+      <button class="rec" id="start">● Record this meeting</button>`
+    : '<p class="muted">Open your Google Meet call, then click this icon on the Meet tab to record it.</p>'}`;
+  if ($('#send')) $('#send').onclick = e => { e.preventDefault(); send({ type: 'send-pending' }); };
+  if ($('#recover')) $('#recover').onclick = async e => { e.preventDefault(); await send({ type: 'recover-draft' }); draw(); };
+  if ($('#allow')) $('#allow').onclick = e => { e.preventDefault(); chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') }); };
+  if ($('#start')) $('#start').onclick = async () => {
+    $('#start').disabled = true;
+    const res = await send({ type: 'start' });
+    if (!res?.ok) { $('#start').disabled = false; alert(res?.error || 'Could not start recording.'); }
+    draw();
+  };
+}
+
+draw();

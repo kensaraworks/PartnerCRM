@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Allow microphone · Partner CRM Recorder</title>
+<link rel="stylesheet" href="popup.css">
+<style>body { width: auto; max-width: 520px; margin: 40px auto; } main { gap: 14px; }</style>
+</head>
+<body>
+  <header><img src="icons/icon-32.png" alt=""><strong>Partner CRM Recorder</strong></header>
+  <main>
+    <p>To include <strong>your own voice</strong> in meeting transcripts, the recorder needs your microphone. Chrome will ask once; choose <strong>Allow</strong>.</p>
+    <p class="muted">Audio is transcribed on this computer and never uploaded or kept.</p>
+    <button class="primary" id="ask">Allow microphone</button>
+    <p id="result"></p>
+  </main>
+  <script src="permission.js"></script>
+</body>
+</html>

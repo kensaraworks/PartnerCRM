@@ -132,6 +132,12 @@ Tell the other participants you are taking AI notes: recording a call without te
 
 
 
+## 7. Partner CRM Recorder extension (Google Meet, one click)
+
+For Meet calls in the browser, the **Partner CRM Recorder** Chrome extension records with one click on the Meet tab: no bot, no screen picker. It captures the Meet tab and your microphone, transcribes on your computer with Whisper, and opens **Log meeting** in the CRM, organised and linked to the Schedule entry. Install and use: see `extension/README.md` (about 5 minutes, once per computer). For the Teams or Zoom desktop apps, use **● Record** in the CRM (section 6).
+
+## How the Schedule is built
+
 - The crawler signs in to Hostinger over **IMAP** with read-only access. It never marks mail as read, moves it or deletes it.
 - It reads **Inbox and Sent**. The Sent folder is found automatically, so invites and meeting emails you send are picked up too, and a partner is recognised from the To/Cc addresses. An invite in both folders is saved once.
 - **Calendar invites** (Google Calendar, Outlook/Teams, Zoom) are read exactly, whether or not you accepted them. This covers recurring series and cancellations. "Not responded" shows when you haven't replied.
