@@ -47,7 +47,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'start': {
         // Called from the popup, which the person opened on the meeting tab
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tab || !self.meetingPlatform(tab.url || '')) {
+        if (!tab || (!self.meetingPlatform(tab.url || '') && !msg.anyTab)) {
           return sendResponse({ ok: false, error: 'Open the meeting tab first (Google Meet, or Teams or Zoom in the browser), then click Record.' });
         }
         const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });

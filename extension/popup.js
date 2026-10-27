@@ -46,16 +46,19 @@ async function draw() {
     ${platform ? `
       <p class="muted">Records this ${esc(platform)} tab and your microphone, and transcribes them on this computer. Tell the others you're taking AI notes.</p>
       <button class="rec" id="start">● Record this meeting</button>`
-    : '<p class="muted">Open your call in the browser (Google Meet, or Teams or Zoom on the web), then click this icon on that tab to record it. For the Teams or Zoom desktop apps, use ● Record in the CRM.</p>'}`;
+    : `<p class="muted">This tab isn't recognised as a meeting. Open your call in the browser (Google Meet, or Teams or Zoom on the web) and click this icon on that tab. For the Teams or Zoom desktop apps, use ● Record in the CRM.</p>
+       ${/^https:/.test(tab?.url || '') ? '<button id="start-any">Record this tab anyway</button>' : ''}`}`;
   if ($('#send')) $('#send').onclick = e => { e.preventDefault(); send({ type: 'send-pending' }); };
   if ($('#recover')) $('#recover').onclick = async e => { e.preventDefault(); await send({ type: 'recover-draft' }); draw(); };
   if ($('#allow')) $('#allow').onclick = e => { e.preventDefault(); chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') }); };
-  if ($('#start')) $('#start').onclick = async () => {
-    $('#start').disabled = true;
-    const res = await send({ type: 'start' });
-    if (!res?.ok) { $('#start').disabled = false; alert(res?.error || 'Could not start recording.'); }
+  const startWith = (btn, extra) => btn && (btn.onclick = async () => {
+    btn.disabled = true;
+    const res = await send({ type: 'start', ...extra });
+    if (!res?.ok) { btn.disabled = false; alert(res?.error || 'Could not start recording.'); }
     draw();
-  };
+  });
+  startWith($('#start'), {});
+  startWith($('#start-any'), { anyTab: true });
 }
 
 draw();
