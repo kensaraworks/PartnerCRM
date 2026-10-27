@@ -5,6 +5,8 @@ const pad = n => String(n).padStart(2, '0');
 const clock = s => `${Math.floor(s / 60)}:${pad(Math.floor(s % 60))}`;
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let timer = null;
+// "· 3 pieces left, about 1 min": transcription runs behind the call; this is what's still queued
+const backlog = st => !st.pending ? '' : ` · ${st.pending} piece${st.pending > 1 ? 's' : ''} left${st.secondsLeft ? `, about ${st.secondsLeft < 60 ? `${st.secondsLeft} s` : `${Math.ceil(st.secondsLeft / 60)} min`}` : ''}`;
 
 async function micAllowed() {
   try { return (await navigator.permissions.query({ name: 'microphone' })).state === 'granted'; } catch { return false; }
@@ -20,10 +22,11 @@ async function draw() {
     const loading = !st.ready && !st.error
       ? (st.progress?.total ? `Getting Whisper ready (one-time download): ${Math.round(100 * st.progress.loaded / st.progress.total)}%` : 'Getting Whisper ready…') : '';
     main.innerHTML = `
-      <div class="timer">${st.status === 'recording' ? '<span class="dot"></span>' : ''}${st.status === 'recording' ? `Recording ${clock(st.elapsed)}` : `Finishing… ${st.pending > 0 ? `(${st.pending} left)` : ''}`}</div>
+      <div class="timer">${st.status === 'recording' ? '<span class="dot"></span>' : ''}${st.status === 'recording' ? `Recording ${clock(st.elapsed)}` : 'Finishing the transcript…'}</div>
       <p class="muted">${esc(st.title || '')}</p>
       ${st.error ? `<p class="error">${esc(st.error)}</p>` : ''}
-      <p class="muted">${esc(loading || `${st.words} words${st.pending > 1 ? ` · ${st.pending} pieces waiting` : ''}`)}</p>
+      <p class="muted">${esc(loading || `${st.words} words${backlog(st)}`)}</p>
+      ${st.model ? `<p class="muted small">${esc(st.model)}</p>` : ''}
       ${st.last ? `<div class="last">${esc(st.last.slice(-200))}</div>` : ''}
       ${st.status === 'recording' ? `
         <select id="lang" aria-label="Language spoken"><option value="">Language: auto</option><option value="english">English</option><option value="hindi">Hindi</option></select>
