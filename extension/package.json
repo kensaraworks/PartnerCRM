@@ -1,0 +1,8 @@
+{
+  "name": "partner-crm-recorder",
+  "private": true,
+  "description": "Chrome extension: transcribe a Meet tab + microphone with Whisper on this computer and log it in Partner CRM",
+  "scripts": {
+    "build": "node build.js"
+  }
+}

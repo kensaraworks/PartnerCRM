@@ -29,6 +29,7 @@ Only the three people in `supabase/team.sql` can sign in: Prince, Nitin Arora an
 - **Log meeting → Quick notes**: type or speak the meeting in one box; **Organise notes** fills the conclusion and other fields and proposes action items and new prospects to create with the meeting.
 - **Fathom**: every meeting Fathom records is logged automatically: the meeting, the host company as a prospect, opportunities and action items (setup in SETUP.md section 5).
 - **● Record**: transcribe a meeting on your own computer with Whisper running in the browser (no bot joins, audio never leaves the PC), then file it with Organise notes (SETUP.md section 6).
+- **Partner CRM Recorder** (Chrome extension, `extension/`): one click on a Google Meet tab records it the same way, without the screen picker.
 - **Meeting reminders**: a push notification on phone or desktop when a partner meeting ends, to log it (turn on in **Lists & Data**).
 - **Meetings / Action Items / Opportunities / Engagements**: same fields as the Excel sheets, with search, filters, sorting and CSV export.
 - **Lists & Data**: dropdown values and exports.

@@ -942,6 +942,26 @@ function openRecordedTranscript(notes, ev, started) {
   else setNotesStatus('Pick the partner or prospect, then press Organise notes.');
 }
 
+// Transcripts from the Partner CRM Recorder extension (extension/), handed over by its bridge script
+const meetCode = url => (String(url || '').match(/meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3})/i) || [])[1]?.toLowerCase() || null;
+window.addEventListener('message', e => {
+  if (e.source !== window || e.data?.source !== 'partner-crm-recorder' || e.data.type !== 'transcript') return;
+  const t = e.data.transcript || {};
+  if (!t.text || $('#shell').hidden || $('#modal').open) return;   // signed in, one at a time; the extension offers it again later
+  const started = new Date(t.startedAt || Date.now());
+  // The Schedule entry for this call: same Meet link, else the nearest meeting within an hour
+  const code = meetCode(t.url);
+  const ev = (code && DB.events.find(x => meetCode(x.meeting_link) === code && !x.logged_meeting_id))
+    || DB.events.filter(x => !x.logged_meeting_id && x.status !== 'cancelled' && x.status !== 'dismissed' && Math.abs(new Date(x.starts_at) - started) < 3600e3)
+      .sort((a, b) => Math.abs(new Date(a.starts_at) - started) - Math.abs(new Date(b.starts_at) - started))[0]
+    || null;
+  // Keep a copy here until the meeting is saved (same safety net as the in-page recorder), then release it
+  try { localStorage.setItem(REC_SAVED_KEY, JSON.stringify({ at: started.getTime(), eventId: ev?.id || null, text: t.text })); } catch { /* ignore */ }
+  window.postMessage({ source: 'partner-crm', type: 'received', id: t.id }, location.origin);
+  toast('Transcript received from the recorder');
+  openRecordedTranscript(`Transcript (recorded with the Partner CRM Recorder, ${t.minutes || 1} min${t.recovered ? ', recovered' : ''}):\n${t.text}`, ev, started);
+});
+
 function cancelRecording() {
   if (!confirm('Discard this recording and its transcript?')) return;
   REC.status = 'finishing';
@@ -1877,6 +1897,7 @@ async function boot() {
   await registerServiceWorker();
   refreshPushSubscription();
   drawRecorder();
+  window.postMessage({ source: 'partner-crm', type: 'ready' }, location.origin);   // the recorder extension may have a transcript waiting
   await route();
 }
 
