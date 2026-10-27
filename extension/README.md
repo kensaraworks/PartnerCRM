@@ -15,7 +15,7 @@ Records a **Google Meet**, **Microsoft Teams (web)** or **Zoom (web client)** ca
 
 ## Use
 1. Join the call in Chrome: Google Meet, Teams at teams.microsoft.com (or teams.live.com), or Zoom via **Join from your browser**. Tell the others you're taking AI notes.
-2. On the meeting tab, click the extension icon → **● Record this meeting**. The icon shows **REC**; you hear the call as normal (headphones are fine).
+2. On the meeting tab (or any tab whose sound you want transcribed: the button is always there), click the extension icon → **● Record this meeting**. The icon shows **REC**; you hear the call as normal (headphones are fine).
 3. Click the icon any time to see the timer and the latest transcript; **Stop & log** when done.
 4. The CRM opens (or comes to the front) with **Log meeting** filled in from the transcript, linked to the Schedule entry with the same Meet or Zoom link (Teams: the meeting nearest in time). Check it and **Save**.
 

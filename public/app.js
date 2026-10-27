@@ -947,7 +947,7 @@ function openRecordedTranscript(notes, ev, started) {
 // Same call? Google Meet code, or Zoom meeting number. (Teams web addresses carry no stable meeting id.)
 function meetingKey(url) {
   const s = String(url || '');
-  const meet = s.match(/meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3})/i);
+  const meet = s.match(/meet\.google\.com\/(?:[^?#]*\/)?([a-z]{3}-[a-z]{4}-[a-z]{3})(?=[/?#]|$)/i);
   if (meet) return `meet:${meet[1].toLowerCase()}`;
   const zoom = s.match(/zoom\.us\/(?:j|wc(?:\/join)?)\/(\d{9,11})/i);
   return zoom ? `zoom:${zoom[1]}` : null;
