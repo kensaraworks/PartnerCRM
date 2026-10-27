@@ -48,7 +48,7 @@ async function load({ cpuOnly = false } = {}) {
       } catch (err) {
         errors.push(err?.message || String(err));
         // A download problem won't be fixed by other settings: try the next publisher instead
-        if (/fetch|network|404|Could not locate/i.test(errors[errors.length - 1])) break;
+        if (/Could not locate|404|network|Failed to fetch$/i.test(errors[errors.length - 1])) break;
       }
     }
   }
