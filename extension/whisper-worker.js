@@ -9,6 +9,9 @@ env.backends.onnx.wasm.wasmPaths = {
   wasm: new URL('vendor/ort-wasm-simd-threaded.wasm', self.location).href,
 };
 env.backends.onnx.wasm.numThreads = 1;
+// By default the engine's loader is re-imported from a temporary blob: address, which Chrome forbids
+// in extensions ("no available backend found"). Load it straight from the extension's files instead.
+env.useWasmCache = false;
 
 const MODELS = ['onnx-community/whisper-base', 'Xenova/whisper-base'];
 let transcriber = null;
