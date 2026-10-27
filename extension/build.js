@@ -1,7 +1,7 @@
 // Puts Whisper's runtime into extension/vendor/. Chrome extensions may not load code from the internet,
 // so transformers.js and the ONNX Runtime WebAssembly files must ship inside the extension.
 // Run once (and after updates):  node build.js
-// It downloads the three exact files (~14 MB) from jsDelivr; no `npm install` needed.
+// It downloads the three exact files (~24 MB) from jsDelivr; no `npm install` needed.
 const fs = require('fs');
 const path = require('path');
 
@@ -9,8 +9,9 @@ const TRANSFORMERS = '4.2.0';
 const ORT = '1.26.0-dev.20260416-b7804b056c';   // the ONNX Runtime build transformers.js 4.2.0 was made with
 const FILES = [
   { name: 'transformers.min.js', pkg: '@huggingface/transformers', version: TRANSFORMERS },
-  { name: 'ort-wasm-simd-threaded.mjs', pkg: 'onnxruntime-web', version: ORT },
-  { name: 'ort-wasm-simd-threaded.wasm', pkg: 'onnxruntime-web', version: ORT },
+  // The "asyncify" build runs on both the CPU (WebAssembly) and the graphics chip (WebGPU)
+  { name: 'ort-wasm-simd-threaded.asyncify.mjs', pkg: 'onnxruntime-web', version: ORT },
+  { name: 'ort-wasm-simd-threaded.asyncify.wasm', pkg: 'onnxruntime-web', version: ORT },
 ];
 
 (async () => {
