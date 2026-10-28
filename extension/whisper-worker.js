@@ -48,6 +48,18 @@ async function hasGpu() {
   try { return !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { return false; }
 }
 
+// The library reports progress while reading files from the browser's cache too, so check which files
+// really come from the internet: only those make it a download (the first time, or after Chrome cleared its storage)
+const cached = {};
+function checkCached(model, file) {
+  const key = `${model}/${file}`;
+  if (key in cached || typeof caches === 'undefined') return;
+  cached[key] = null;
+  caches.open(env.cacheKey || 'transformers-cache')
+    .then(c => c.match(`${env.remoteHost.replace(/\/$/, "")}/${env.remotePathTemplate.replace("{model}", model).replace("{revision}", "main")}${file}`))
+    .then(hit => { cached[key] = !!hit; }, () => { cached[key] = null; });
+}
+
 async function load({ cpuOnly = false } = {}) {
   const engine = await findEngine();
   if (!engine) throw new Error(MISSING);
@@ -62,10 +74,12 @@ async function load({ cpuOnly = false } = {}) {
         transcriber = await pipeline('automatic-speech-recognition', model, {
           ...attempt,
           progress_callback: p => {
+            if (p.status === 'initiate') checkCached(model, p.file);
             if (p.status !== 'progress' || !p.total) return;
             files[p.file] = { loaded: p.loaded, total: p.total };
             const all = Object.values(files);
-            postMessage({ type: 'progress', loaded: all.reduce((s, f) => s + f.loaded, 0), total: all.reduce((s, f) => s + f.total, 0) });
+            postMessage({ type: 'progress', loaded: all.reduce((s, f) => s + f.loaded, 0), total: all.reduce((s, f) => s + f.total, 0),
+              downloading: Object.keys(files).some(f => cached[`${model}/${f}`] === false) });
           },
         });
         usingGpu = attempt.device === 'webgpu';

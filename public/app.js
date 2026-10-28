@@ -852,6 +852,7 @@ async function startRecording(ev = null) {
   mix.connect(node);
   REC.display.getTracks().forEach(t => t.addEventListener('ended', () => stopRecording()));   // "Stop sharing" in the browser
 
+  navigator.storage?.persist?.().catch(() => {});   // ask Chrome not to clear the downloaded model when space runs low
   REC.worker = CFG.mock ? demoTranscriber() : new Worker('/recorder-worker.js', { type: 'module' });
   REC.worker.onmessage = e => onTranscriberMessage(e.data);
   REC.worker.postMessage({ type: 'load' });
@@ -1003,7 +1004,7 @@ function drawRecorder() {
   const words = recTranscript().split(/\s+/).filter(Boolean).length;
   const last = REC.parts.filter(Boolean).slice(-1)[0] || '';
   const loading = !REC.ready && !REC.error && REC.progress?.total
-    ? `Getting the transcriber ready (one-time download): ${Math.round(100 * REC.progress.loaded / REC.progress.total)}%`
+    ? `${REC.progress.downloading ? 'Downloading the transcriber (first time only)' : 'Loading the transcriber'}: ${Math.round(100 * REC.progress.loaded / REC.progress.total)}%`
     : !REC.ready && !REC.error ? 'Getting the transcriber ready…' : '';
   const behind = REC.pending > 1 ? ` · ${REC.pending} pieces waiting` : '';
   const title = REC.status === 'starting' ? 'Starting…' : REC.status === 'finishing' ? `Finishing the transcript${REC.pending > 0 ? ` (${REC.pending} left)` : ''}…` : `Recording ${fmtClock(elapsed)}`;

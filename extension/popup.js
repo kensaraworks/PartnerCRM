@@ -20,7 +20,7 @@ async function draw() {
 
   if (st.status === 'recording' || st.status === 'finishing') {
     const loading = !st.ready && !st.error
-      ? (st.progress?.total ? `Getting Whisper ready (one-time download): ${Math.round(100 * st.progress.loaded / st.progress.total)}%` : 'Getting Whisper ready…') : '';
+      ? (st.progress?.total ? `${st.progress.downloading ? 'Downloading Whisper (first time only)' : 'Loading Whisper'}: ${Math.round(100 * st.progress.loaded / st.progress.total)}%` : 'Getting Whisper ready…') : '';
     main.innerHTML = `
       <div class="timer">${st.status === 'recording' ? '<span class="dot"></span>' : ''}${st.status === 'recording' ? `Recording ${clock(st.elapsed)}` : 'Finishing the transcript…'}</div>
       <p class="muted">${esc(st.title || '')}</p>
