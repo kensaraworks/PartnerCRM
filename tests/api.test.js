@@ -62,3 +62,35 @@ test('notify: rejects a wrong secret and words the reminder clearly', async () =
   assert.match(msg.body, /SOC 2 referral discussion ended at 4:00 pm/i);
   assert.equal(msg.url, '/#/schedule?log=abc-1');
 });
+
+test('organise-notes: falls back to Grok (GROK_API_KEY) when Gemini fails, picking a current model', async () => {
+  Object.assign(process.env, { SUPABASE_URL: 'https://sb.test', SUPABASE_ANON_KEY: 'anon', GEMINI_API_KEY: 'g', GROK_API_KEY: 'xai-test' });
+  delete process.env.XAI_API_KEY; delete process.env.GROK_MODEL;
+  const calls = [];
+  const realFetch = global.fetch;
+  global.fetch = async (url, opts = {}) => {
+    calls.push(String(url));
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    if (url.endsWith('/auth/v1/user')) return json({ email: 'prince@kensara.in' });
+    if (url.endsWith('/rpc/is_team_member')) return json(true);
+    if (url.includes('generativelanguage')) return json({ error: 'quota' }, 429);
+    if (url.endsWith('/v1/models')) return json({ data: [{ id: 'grok-3-mini' }, { id: 'grok-4.3' }, { id: 'grok-4.3-fast' }, { id: 'grok-2-image' }] });
+    if (url.endsWith('/chat/completions')) {
+      assert.equal(JSON.parse(opts.body).model, 'grok-4.3-fast');
+      assert.equal(opts.headers.Authorization, 'Bearer xai-test');
+      return json({ choices: [{ message: { content: '{"meeting":{"conclusion":"Start a pilot."},"action_items":[],"new_prospects":[]}' } }] });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  try {
+    delete require.cache[require.resolve('../api/organise-notes')];
+    const handler = require('../api/organise-notes');
+    const res = { statusCode: 0, headers: {}, body: '', setHeader(k, v) { this.headers[k] = v; }, end(b) { this.body = b; } };
+    await handler({ method: 'POST', headers: { authorization: 'Bearer jwt' }, body: { notes: 'We agreed to start a pilot.' } }, res);
+    assert.equal(res.statusCode, 200, res.body);
+    const out = JSON.parse(res.body);
+    assert.equal(out.provider, 'grok');
+    assert.equal(out.meeting.conclusion, 'Start a pilot.');
+    assert.equal(calls.filter(u => u.includes('generativelanguage')).length, 2, 'both Gemini models were tried first');
+  } finally { global.fetch = realFetch; }
+});
