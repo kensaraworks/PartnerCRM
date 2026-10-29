@@ -74,7 +74,7 @@ The button appears only for team members with sync rights (Prince); the server c
 
 ### Activity trail and quick notes
 1. In Supabase **SQL Editor**, run `supabase/migrations/20261023000000_activity_notes_reminders.sql`. From then on every change anyone makes is recorded: see the **Activity** page and the **History** box on each record.
-2. In Vercel **Settings → Environment Variables**, add `GEMINI_API_KEY` (the same key as in GitHub; `XAI_API_KEY` too if you use Grok) and redeploy. This turns on **Organise notes** in the meeting form.
+2. In Vercel **Settings → Environment Variables**, add `GEMINI_API_KEY` (the same key as in GitHub) and redeploy. This turns on **Organise notes** in the meeting form. Optionally add `GROK_API_KEY` (an xAI key from https://console.x.ai; `XAI_API_KEY` also works): when both Gemini models fail or hit their limit, the notes go to Grok instead. The newest quick Grok model the key can use is picked automatically; set `GROK_MODEL` to choose one.
 
 In **Log meeting**, type or press **🎤 Speak** in **Quick notes** (voice typing works in Chrome and Edge, and on phones; choose English or हिन्दी). **Organise notes** fills the discussion, conclusion, details to share and next steps, and lists the action items and new companies it heard. Untick anything you don't want, then **Save**: the meeting, its action items (linked to the meeting) and new prospects (stage *New lead*) are created together. The raw notes are kept with the meeting.
 
