@@ -728,19 +728,20 @@ async function updateEvent(id, patch) {
 
 const FREE_MAIL = /^(gmail|googlemail|yahoo|ymail|outlook|hotmail|live|msn|icloud|me|aol|rediffmail|proton|protonmail|zoho|gmx)\./i;
 
-// Unknown company in a meeting invite -> new prospect, prefilled from the organiser's address
-function addProspectFromEvent(ev) {
-  const raw = ev.organizer || ev.email_from || '';
+// Best guess at a prospect from an address like `Priya Shah <priya@certpro.in>`
+function prospectGuess(raw = '') {
   const email = (raw.match(/[\w.%+-]+@[\w.-]+\.[a-z]{2,}/i) || [''])[0].toLowerCase();
   const name = raw.replace(/<[^>]*>/, '').replace(/["']/g, '').trim();
   const domain = email.split('@')[1] || '';
   const company = domain && !FREE_MAIL.test(domain)
     ? domain.split('.')[0].replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : '';
+  return { company, website: company ? domain : '', contact: name && name !== email ? name : '', email };
+}
+
+// Unknown company in a meeting invite -> new prospect, prefilled from the organiser's address
+function addProspectFromEvent(ev) {
   openForm('prospects', null, {
-    company,
-    website: company ? domain : '',
-    contact: name && name !== email ? name : '',
-    email,
+    ...prospectGuess(ev.organizer || ev.email_from || ''),
     prospect_stage: 'In discussion',
     lead_source: 'Meeting invite / email',
   }, saved => updateEvent(ev.id, { partner_id: saved.id, partner_locked: true }));
@@ -852,6 +853,7 @@ async function startRecording(ev = null) {
   mix.connect(node);
   REC.display.getTracks().forEach(t => t.addEventListener('ended', () => stopRecording()));   // "Stop sharing" in the browser
 
+  navigator.storage?.persist?.().catch(() => {});   // ask Chrome not to clear the downloaded model when space runs low
   REC.worker = CFG.mock ? demoTranscriber() : new Worker('/recorder-worker.js', { type: 'module' });
   REC.worker.onmessage = e => onTranscriberMessage(e.data);
   REC.worker.postMessage({ type: 'load' });
@@ -1003,7 +1005,7 @@ function drawRecorder() {
   const words = recTranscript().split(/\s+/).filter(Boolean).length;
   const last = REC.parts.filter(Boolean).slice(-1)[0] || '';
   const loading = !REC.ready && !REC.error && REC.progress?.total
-    ? `Getting the transcriber ready (one-time download): ${Math.round(100 * REC.progress.loaded / REC.progress.total)}%`
+    ? `${REC.progress.downloading ? 'Downloading the transcriber (first time only)' : 'Loading the transcriber'}: ${Math.round(100 * REC.progress.loaded / REC.progress.total)}%`
     : !REC.ready && !REC.error ? 'Getting the transcriber ready…' : '';
   const behind = REC.pending > 1 ? ` · ${REC.pending} pieces waiting` : '';
   const title = REC.status === 'starting' ? 'Starting…' : REC.status === 'finishing' ? `Finishing the transcript${REC.pending > 0 ? ` (${REC.pending} left)` : ''}…` : `Recording ${fmtClock(elapsed)}`;
@@ -1522,6 +1524,7 @@ function openForm(ent, rec = null, prefill = {}, afterSave = null, title = null)
 
   // Picking a meeting fills in its partner
   const mSel = $('#in-meeting_id'), pSel = $('#in-partner_id');
+  if (pSel) bindNewProspect(pSel);
   if (mSel && pSel) mSel.onchange = () => {
     const pid = mSel.selectedOptions[0]?.dataset.partner;
     if (pid) pSel.value = pid;
@@ -1539,6 +1542,56 @@ function openForm(ent, rec = null, prefill = {}, afterSave = null, title = null)
 
   $('#modal').showModal();
   $('#modal-body').querySelector('input:not([disabled]), select, textarea')?.focus();
+}
+
+// "+ New prospect" next to a partner picker: create the company without leaving this form
+function bindNewProspect(pSel) {
+  const label = pSel.closest('label');
+  label.querySelector('span').insertAdjacentHTML('beforeend', '<button type="button" class="link-btn np-link" id="np-open">+ New prospect</button>');
+  label.insertAdjacentHTML('afterend', `
+    <div class="full np-box" id="np-box" hidden>
+      <div class="np-title">New prospect</div>
+      <div class="np-fields">
+        <input id="np-company" placeholder="Company *" aria-label="Company">
+        <input id="np-contact" placeholder="Contact person" aria-label="Contact person">
+        <input id="np-email" type="email" placeholder="Email" aria-label="Email">
+      </div>
+      <div class="np-actions"><button type="button" class="btn small primary" id="np-save">Create prospect</button><button type="button" class="btn small" id="np-cancel">Cancel</button></div>
+    </div>`);
+  const box = $('#np-box');
+  let guess = {};
+  $('#np-open').onclick = () => {
+    // Prefill from the first outside address among the attendees (e.g. from a calendar invite)
+    const others = ($('#in-partner_attendees')?.value || '').split(/[,;\n]/).map(x => x.trim())
+      .filter(x => /@/.test(x) && !/@kensara\.in\b/i.test(x));
+    guess = prospectGuess(others[0] || '');
+    $('#np-company').value = guess.company; $('#np-contact').value = guess.contact; $('#np-email').value = guess.email;
+    box.hidden = false; $('#np-open').hidden = true;
+    $('#np-company').focus();
+  };
+  $('#np-cancel').onclick = () => { box.hidden = true; $('#np-open').hidden = false; };
+  $('#np-save').onclick = async () => {
+    const company = $('#np-company').value.trim();
+    if (!company) { $('#np-company').classList.add('invalid'); $('#np-company').focus(); return; }
+    const email = $('#np-email').value.trim().toLowerCase();
+    const domain = email.split('@')[1] || '';
+    const btn = $('#np-save'); btn.disabled = true;
+    const saved = await saveRecord('prospects', null, {
+      company,
+      contact: $('#np-contact').value.trim(),
+      email,
+      website: guess.website && domain === guess.website ? guess.website : (domain && !FREE_MAIL.test(domain) ? domain : ''),
+      prospect_stage: 'In discussion',
+      lead_source: 'Meeting',
+    });
+    btn.disabled = false;
+    if (!saved) return;
+    // Rebuild the picker so the new prospect is listed, and select it
+    pSel.innerHTML = `<option value="">Select partner or prospect…</option>${orgOptions(saved.id)}`;
+    pSel.value = saved.id;
+    pSel.classList.remove('invalid');
+    box.hidden = true; $('#np-open').hidden = false;
+  };
 }
 
 // ---------- quick notes: type or speak, then organise into the meeting, action items and prospects ----------

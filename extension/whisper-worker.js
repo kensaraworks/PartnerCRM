@@ -4,10 +4,20 @@
 import { pipeline, env } from './vendor/transformers.min.js';
 
 env.allowLocalModels = false;
-env.backends.onnx.wasm.wasmPaths = {
-  mjs: new URL('vendor/ort-wasm-simd-threaded.asyncify.mjs', self.location).href,
-  wasm: new URL('vendor/ort-wasm-simd-threaded.asyncify.wasm', self.location).href,
+
+// The engine files `node build.js` puts in vendor/. The "asyncify" build also drives the graphics chip;
+// older installs only have the plain (CPU) build, which still works, just slower.
+const vendorUrl = name => new URL(`vendor/${name}`, self.location).href;
+const exists = async name => { try { return (await fetch(vendorUrl(name), { method: 'HEAD' })).ok; } catch { return false; } };
+// Checked when Whisper is first loaded (not at start-up, so no message from the recorder is missed)
+const findEngine = async () => {
+  for (const [flavour, gpu] of [['asyncify.', true], ['', false]]) {
+    const mjs = `ort-wasm-simd-threaded.${flavour}mjs`, wasm = `ort-wasm-simd-threaded.${flavour}wasm`;
+    if (await exists(mjs) && await exists(wasm)) return { gpu, paths: { mjs: vendorUrl(mjs), wasm: vendorUrl(wasm) } };
+  }
+  return null;
 };
+const MISSING = 'The extension\'s engine files are missing. In the extension folder run "node build.js", then press Reload on the extension in chrome://extensions.';
 // Several CPU cores need cross-origin isolation, but Chrome then refuses to hand tab audio to the
 // extension ("Error starting tab capture"), so the extension isn't isolated and this stays at 1
 const THREADS = self.crossOriginIsolated ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
@@ -38,7 +48,23 @@ async function hasGpu() {
   try { return !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { return false; }
 }
 
+// The library reports progress while reading files from the browser's cache too, so check which files
+// really come from the internet: only those make it a download (the first time, or after Chrome cleared its storage)
+const cached = {};
+function checkCached(model, file) {
+  const key = `${model}/${file}`;
+  if (key in cached || typeof caches === 'undefined') return;
+  cached[key] = null;
+  caches.open(env.cacheKey || 'transformers-cache')
+    .then(c => c.match(`${env.remoteHost.replace(/\/$/, "")}/${env.remotePathTemplate.replace("{model}", model).replace("{revision}", "main")}${file}`))
+    .then(hit => { cached[key] = !!hit; }, () => { cached[key] = null; });
+}
+
 async function load({ cpuOnly = false } = {}) {
+  const engine = await findEngine();
+  if (!engine) throw new Error(MISSING);
+  env.backends.onnx.wasm.wasmPaths = engine.paths;
+  if (!engine.gpu) cpuOnly = true;
   const files = {};
   const errors = [];
   const attempts = !cpuOnly && await hasGpu() ? [...GPU_ATTEMPTS, ...CPU_ATTEMPTS] : CPU_ATTEMPTS;
@@ -48,18 +74,23 @@ async function load({ cpuOnly = false } = {}) {
         transcriber = await pipeline('automatic-speech-recognition', model, {
           ...attempt,
           progress_callback: p => {
+            if (p.status === 'initiate') checkCached(model, p.file);
             if (p.status !== 'progress' || !p.total) return;
             files[p.file] = { loaded: p.loaded, total: p.total };
             const all = Object.values(files);
-            postMessage({ type: 'progress', loaded: all.reduce((s, f) => s + f.loaded, 0), total: all.reduce((s, f) => s + f.total, 0) });
+            postMessage({ type: 'progress', loaded: all.reduce((s, f) => s + f.loaded, 0), total: all.reduce((s, f) => s + f.total, 0),
+              downloading: Object.keys(files).some(f => cached[`${model}/${f}`] === false) });
           },
         });
         usingGpu = attempt.device === 'webgpu';
         return `Whisper base · ${label}`;
       } catch (err) {
-        errors.push(err?.message || String(err));
-        // A download problem won't be fixed by other settings: try the next publisher instead
-        if (/fetch|network|404|Could not locate/i.test(errors[errors.length - 1])) break;
+        const message = err?.message || String(err);
+        // The engine's own files failed to load: other settings won't help
+        if (/dynamically imported module|no available backend/i.test(message) && attempt.device === 'wasm') throw new Error(`${MISSING} (${message})`);
+        errors.push(message);
+        // A model download problem won't be fixed by other settings: try the next publisher instead
+        if (/Could not locate|404|network|Failed to fetch$/i.test(message)) break;
       }
     }
   }
