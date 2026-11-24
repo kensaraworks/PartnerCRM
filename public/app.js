@@ -591,7 +591,7 @@ function renderDashboard() {
   view().innerHTML = `
     <div id="reminder-nudge"></div>
     <div class="kpis">
-      ${kpi('Meetings today', today.length, '#/schedule')}
+      ${kpi('Meetings today', today.length, `#/schedule?d=${todayStr()}`)}
       ${kpi('Open action items', acts.filter(isOpenAction).length, '#/actions?q=0')}
       ${kpi('Overdue actions', overdue.length, '#/actions?q=1', overdue.length > 0)}
       ${kpi('Active opportunities', activeOpps.length, '#/opportunities?q=0')}
@@ -605,7 +605,7 @@ function renderDashboard() {
     <div class="grid-2">
       <div class="stack">
         <div class="card">
-          <div class="card-head"><h3>Today’s meetings <span class="sub">${esc(fmtLongDate(todayStr()))}</span></h3><a href="#/schedule">Full schedule</a></div>
+          <div class="card-head"><h3>Today’s meetings <span class="sub">${esc(fmtLongDate(todayStr()))}</span></h3><a href="#/schedule?d=${todayStr()}">Full schedule</a></div>
           ${today.length ? `<ul class="agenda mini-agenda">${today.sort((a, b) => a.starts_at.localeCompare(b.starts_at)).map(ev => eventItemHtml(ev, { compact: true })).join('')}</ul>`
             : '<div class="empty">No partner or prospect meetings today.</div>'}
         </div>
@@ -634,9 +634,21 @@ function renderDashboard() {
 
 const SCHED = { mode: 'partner' }; // partner | all | dismissed
 
+// The day last looked at stays selected when coming back to the Schedule (for example after making a
+// meeting's company a prospect); only "Today" and the dashboard links jump back to today
+const DAY_KEY = 'crm-schedule-day';
+const isDay = d => /^\d{4}-\d{2}-\d{2}$/.test(d || '');
+function rememberedDay() {
+  if (isDay(SCHED.day)) return SCHED.day;
+  try { const d = sessionStorage.getItem(DAY_KEY); if (isDay(d)) return d; } catch { /* storage blocked */ }
+  return null;
+}
+
 async function renderSchedule(params) {
   setTitle('Schedule');
-  const day = /^\d{4}-\d{2}-\d{2}$/.test(params.get('d') || '') ? params.get('d') : todayStr();
+  const day = isDay(params.get('d')) ? params.get('d') : rememberedDay() || todayStr();
+  SCHED.day = day;
+  try { sessionStorage.setItem(DAY_KEY, day); } catch { /* storage blocked */ }
   await ensureEvents(day, addDays(day, 8));
 
   const modeFilter = {
@@ -662,7 +674,7 @@ async function renderSchedule(params) {
       <div class="day-nav">
         <span class="day-title">${esc(fmtLongDate(day))}</span>
         <a class="btn small" href="#/schedule?d=${addDays(day, -1)}" aria-label="Previous day">‹ Prev</a>
-        <a class="btn small" href="#/schedule">Today</a>
+        <a class="btn small" href="#/schedule?d=${todayStr()}">Today</a>
         <a class="btn small" href="#/schedule?d=${addDays(day, 1)}" aria-label="Next day">Next ›</a>
         <input type="date" id="sched-date" value="${day}">
       </div>
@@ -1116,7 +1128,7 @@ function renderDetail(ent, id) {
       .sort((a, b) => a.starts_at.localeCompare(b.starts_at));
     related = `
       <div class="card">
-        <div class="card-head"><h3>Upcoming from mail <span class="sub">${upcoming.length}</span></h3><a href="#/schedule">Schedule</a></div>
+        <div class="card-head"><h3>Upcoming from mail <span class="sub">${upcoming.length}</span></h3><a href="#/schedule?d=${todayStr()}">Schedule</a></div>
         ${upcoming.length ? `<ul class="agenda mini-agenda">${upcoming.map(ev => eventItemHtml(ev, { compact: true }).replace('<strong>', `<strong>${esc(fmtDate(evDate(ev)))} · `)).join('')}</ul>`
           : '<div class="empty">No upcoming meetings found in mail.</div>'}
       </div>
