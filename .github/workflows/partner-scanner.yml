@@ -1,0 +1,59 @@
+name: Partner & prospect scanner
+
+# Runs once daily (08:30 IST / 03:00 UTC) and on demand via the Partners/Prospects Sync button
+# or "Run workflow" on the GitHub Actions tab.
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: save nothing to the CRM, print detected prospects, NDAs and follow-ups to the log.'
+        type: boolean
+        default: false
+      full_rescan:
+        description: 'Full rescan: re-read every email from the last N days (below), not just new ones.'
+        type: boolean
+        default: false
+      lookback_days:
+        description: 'Days of mail to read on a first run or full rescan'
+        type: number
+        default: 60
+
+concurrency:
+  group: partner-scanner
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crawler
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crawler/package-lock.json
+
+      - run: npm ci
+
+      - name: Scan mailbox for prospects, signed NDAs and follow-ups
+        run: node src/partner-scanner.js ${{ inputs.dry_run && '--dry-run' || '' }} ${{ inputs.full_rescan && '--rescan' || '' }}
+        env:
+          IMAP_HOST: ${{ vars.IMAP_HOST || 'imap.hostinger.com' }}
+          IMAP_USER: ${{ secrets.IMAP_USER }}
+          IMAP_PASSWORD: ${{ secrets.IMAP_PASSWORD }}
+          MAILBOXES: ${{ vars.MAILBOXES || 'INBOX' }}
+          INCLUDE_SENT: ${{ vars.INCLUDE_SENT || 'true' }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days || 60 }}
+          MAIL_TIMEZONE: ${{ vars.MAIL_TIMEZONE || 'Asia/Kolkata' }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}

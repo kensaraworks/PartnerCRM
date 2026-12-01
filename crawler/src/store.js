@@ -17,7 +17,34 @@ export function createStore({ url, key }) {
 
   return {
     async partners() {
-      return must(await sb.from('partners').select('id, company, website, email, email_domains'));
+      return must(await sb.from('partners').select('id, kind, company, website, email, email_domains, prospect_stage, agreement_status, partner_locked, owner, last_email_at, last_inbound_at, last_outbound_at, nda_signed_on, partner_since, created_at'));
+    },
+    async snapshot() {
+      const [partners, meetings, actions, events, followups] = await Promise.all([
+        sb.from('partners').select('id, kind, company, website, email, email_domains, prospect_stage, agreement_status, partner_locked, owner, last_email_at, last_inbound_at, last_outbound_at, nda_signed_on, partner_since, created_at'),
+        sb.from('meetings').select('id, partner_id, date, next_meeting_date, owner'),
+        sb.from('actions').select('id, partner_id, date_raised, status'),
+        sb.from('scheduled_events').select('id, partner_id, starts_at, status'),
+        sb.from('followups').select('id, partner_id, meeting_id, status, source, rule_key, due_date'),
+      ]).then(list => list.map(must));
+      return { partners, meetings, actions, events, followups };
+    },
+    async createPartner(row) {
+      return must(await sb.from('partners').insert(row).select('id, kind, company, website, email, email_domains, prospect_stage, agreement_status, partner_locked, owner, last_email_at, last_inbound_at, last_outbound_at, nda_signed_on, partner_since, created_at').single());
+    },
+    async updatePartner(id, patch) {
+      return must(await sb.from('partners').update(patch).eq('id', id).select('id, kind, company, website, email, email_domains, prospect_stage, agreement_status, partner_locked, owner, last_email_at, last_inbound_at, last_outbound_at, nda_signed_on, partner_since, created_at').single());
+    },
+    async createFollowup(row) {
+      const { data, error } = await sb.from('followups').insert(row).select('id, partner_id, rule_key, status').single();
+      if (error) {
+        if (error.code === '23505') return null; // already open for this rule_key
+        throw new Error(`Supabase: ${error.message}`);
+      }
+      return data;
+    },
+    async updateFollowup(id, patch) {
+      return must(await sb.from('followups').update(patch).eq('id', id).select('id, status').single());
     },
     async getState(key) {
       return must(await sb.from('crawler_state').select('value').eq('key', key).maybeSingle())?.value || null;
@@ -29,16 +56,18 @@ export function createStore({ url, key }) {
     async pruneState(prefix, before) {
       must(await sb.from('crawler_state').delete().like('key', `${prefix}%`).lt('updated_at', before.toISOString()));
     },
-    async startRun() {
+    async startRun(job = 'schedule') {
       // A run that GitHub cancelled never finished; don't leave it showing as "running"
       must(await sb.from('crawl_runs').update({ status: 'error', finished_at: new Date().toISOString(), error: 'Run was cancelled or timed out' })
-        .eq('status', 'running').lt('started_at', new Date(Date.now() - 20 * 60 * 1000).toISOString()));
-      return must(await sb.from('crawl_runs').insert({ status: 'running' }).select('id').single()).id;
+        .eq('job', job).eq('status', 'running').lt('started_at', new Date(Date.now() - 20 * 60 * 1000).toISOString()));
+      return must(await sb.from('crawl_runs').insert({ status: 'running', job }).select('id').single()).id;
     },
     async finishRun(id, stats, error) {
+      const extra = stats.extra || null;
       must(await sb.from('crawl_runs').update({
         finished_at: new Date().toISOString(), status: error ? 'error' : 'ok', error: error ? String(error).slice(0, 1000) : null,
-        emails_scanned: stats.scanned, ai_calls: stats.aiCalls, events_upserted: stats.upserted,
+        emails_scanned: stats.scanned, ai_calls: stats.aiCalls || 0, events_upserted: stats.upserted || 0,
+        ...(extra ? { stats: extra } : {}),
       }).eq('id', id));
     },
 

@@ -1,4 +1,5 @@
-// POST /api/sync — starts the "Mail crawler" GitHub Actions workflow on demand.
+// POST /api/sync — starts a GitHub Actions mail workflow on demand.
+// Body (optional): { job: 'schedule' | 'partners' } (defaults to 'schedule').
 // Runs as a Vercel serverless function (and inside server.js for local dev).
 // Only team members with can_sync (supabase/team.sql) can call it; the GitHub token never reaches the browser.
 //
@@ -7,18 +8,26 @@
 //      GH_REPO            owner/name (defaults to the repo Vercel deployed from)
 //      GH_BRANCH          branch holding the workflow (default: the repo's default branch)
 
-const WORKFLOW_FILE = 'mail-crawler.yml';
-const RECENT_RUN_MS = 10 * 60 * 1000;
+const { reply, readJson } = require('./_team');
 
-function reply(res, status, body) {
-  res.statusCode = status;
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
-  res.end(JSON.stringify(body));
-}
+const WORKFLOWS = {
+  schedule: 'mail-crawler.yml',
+  partners: 'partner-scanner.yml',
+};
+const RECENT_RUN_MS = 10 * 60 * 1000;
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') return reply(res, 405, { error: 'Use POST' });
+
+  let body = {};
+  try {
+    body = await readJson(req);
+  } catch {
+    return reply(res, 400, { error: 'Invalid JSON body.' });
+  }
+  const job = body?.job || 'schedule';
+  const workflowFile = WORKFLOWS[job];
+  if (!workflowFile) return reply(res, 400, { error: 'Unknown sync job. Use "schedule" or "partners".' });
 
   const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
   const anonKey = process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_PUBLISHABLE_KEY
@@ -46,11 +55,11 @@ module.exports = async function handler(req, res) {
     return reply(res, 403, { error: 'Your account is not allowed to start a mail sync.' });
   }
 
-  // 2) Don't start another run while one is in progress
-  const runsRes = await sb('/rest/v1/crawl_runs?select=status,started_at&order=started_at.desc&limit=1');
+  // 2) Don't start another run of the same job while one is in progress
+  const runsRes = await sb(`/rest/v1/crawl_runs?select=status,started_at&job=eq.${encodeURIComponent(job)}&order=started_at.desc&limit=1`);
   const [last] = runsRes.ok ? await runsRes.json() : [];
   if (last?.status === 'running' && Date.now() - new Date(last.started_at) < RECENT_RUN_MS) {
-    return reply(res, 409, { error: 'A mail sync is already running.' });
+    return reply(res, 409, { error: 'This sync is already running.' });
   }
 
   // 3) Start the workflow on GH_BRANCH, or the repo's default branch (master/main)
@@ -65,7 +74,7 @@ module.exports = async function handler(req, res) {
     const repoRes = await fetch(`https://api.github.com/repos/${repo}`, { headers: ghHeaders });
     branch = repoRes.ok ? (await repoRes.json()).default_branch : 'main';
   }
-  const gh = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${WORKFLOW_FILE}/dispatches`, {
+  const gh = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/dispatches`, {
     method: 'POST',
     headers: { ...ghHeaders, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ref: branch }),
@@ -76,5 +85,6 @@ module.exports = async function handler(req, res) {
       : gh.status === 404 || gh.status === 422 ? 'Check GH_REPO / GH_BRANCH and that the workflow file is pushed.' : '';
     return reply(res, 502, { error: `GitHub refused to start the sync (${gh.status}). ${hint}`.trim(), detail });
   }
-  return reply(res, 202, { ok: true, requestedAt: new Date().toISOString() });
+  return reply(res, 202, { ok: true, job, requestedAt: new Date().toISOString() });
 };
+module.exports.WORKFLOWS = WORKFLOWS;

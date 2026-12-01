@@ -94,3 +94,51 @@ test('organise-notes: falls back to Grok (GROK_API_KEY) when Gemini fails, picki
     assert.equal(calls.filter(u => u.includes('generativelanguage')).length, 2, 'both Gemini models were tried first');
   } finally { global.fetch = realFetch; }
 });
+
+test('sync: routes schedule vs partners workflows and rejects invalid jobs or non-sync users', async () => {
+  process.env.SUPABASE_URL = 'https://example.supabase.co';
+  process.env.SUPABASE_ANON_KEY = 'anon-key';
+  process.env.GH_DISPATCH_TOKEN = 'gh-token';
+  process.env.GH_REPO = 'acme/partner-crm';
+  process.env.GH_BRANCH = 'main';
+
+  const sync = require('../api/sync');
+  assert.deepEqual(sync.WORKFLOWS, { schedule: 'mail-crawler.yml', partners: 'partner-scanner.yml' });
+
+  const makeRes = () => ({ statusCode: 0, headers: {}, body: '', setHeader(k, v) { this.headers[k] = v; }, end(b) { this.body = b; } });
+  const origFetch = global.fetch;
+  const dispatched = [];
+  let canSync = true;
+  global.fetch = async (url, opts) => {
+    if (url.endsWith('/auth/v1/user')) return new Response(JSON.stringify({ email: 'prince@kensara.in' }), { status: 200 });
+    if (url.endsWith('/rest/v1/rpc/can_sync')) return new Response(JSON.stringify(canSync), { status: 200 });
+    if (url.includes('/rest/v1/crawl_runs')) return new Response('[]', { status: 200 });
+    if (url.includes('/actions/workflows/')) {
+      dispatched.push({ url, body: opts?.body });
+      return new Response(null, { status: 204 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  try {
+    // Rejects unknown job
+    const badRes = makeRes();
+    await sync({ method: 'POST', headers: { authorization: 'Bearer tok' }, body: { job: 'unknown' } }, badRes);
+    assert.equal(badRes.statusCode, 400);
+
+    // Enforces can_sync
+    canSync = false;
+    const denyRes = makeRes();
+    await sync({ method: 'POST', headers: { authorization: 'Bearer tok' }, body: { job: 'partners' } }, denyRes);
+    assert.equal(denyRes.statusCode, 403);
+
+    // Dispatches partner-scanner.yml for job='partners'
+    canSync = true;
+    const okRes = makeRes();
+    await sync({ method: 'POST', headers: { authorization: 'Bearer tok' }, body: { job: 'partners' } }, okRes);
+    assert.equal(okRes.statusCode, 202);
+    assert.equal(JSON.parse(okRes.body).job, 'partners');
+    assert.match(dispatched[0].url, /\/workflows\/partner-scanner\.yml\/dispatches$/);
+  } finally {
+    global.fetch = origFetch;
+  }
+});

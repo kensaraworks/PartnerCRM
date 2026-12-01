@@ -408,3 +408,6 @@ dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 48
   .kpi .value { font-size: 22px; }
   .table-wrap td { grid-template-columns: 96px minmax(0, 1fr); }
 }
+
+.fu-row-actions { display: inline-flex; gap: 6px; flex-wrap: nowrap; }
+.fu-row-actions .btn.small { padding: 2px 8px; font-size: 12px; }

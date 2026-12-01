@@ -1,9 +1,9 @@
 /* In-browser stand-in for Supabase, used by `npm run dev:mock` to preview the UI
    without a Supabase project. Data lives in localStorage; nothing leaves the browser. */
 window.createMockBackend = function createMockBackend() {
-  const KEY = 'partner-crm-mock-v4';
-  const PREFIX = { partners: 'PT', meetings: 'PM', actions: 'AI', opportunities: 'OP', engagements: 'EN' };
-  const LINKS = { partners: ['meetings', 'actions', 'opportunities', 'engagements'], meetings: ['actions', 'opportunities'] };
+  const KEY = 'partner-crm-mock-v5';
+  const PREFIX = { partners: 'PT', meetings: 'PM', actions: 'AI', followups: 'FU', opportunities: 'OP', engagements: 'EN' };
+  const LINKS = { partners: ['meetings', 'actions', 'followups', 'opportunities', 'engagements'], meetings: ['actions', 'opportunities'] };
   const fk = { partners: 'partner_id', meetings: 'meeting_id' };
 
   function seed() {
@@ -20,6 +20,8 @@ window.createMockBackend = function createMockBackend() {
       ['Partnership Type', ['Technology', 'Implementation', 'Reseller', 'Referral', 'Consulting']],
       ['Agreement', ['None', 'NDA', 'MoU', 'Contract']],
       ['Prospect Stage', ['New lead', 'In discussion', 'NDA sent', 'NDA under review', 'On hold', 'Not pursuing']],
+      ['Follow-up Channel', ['Email', 'Call', 'Meeting', 'WhatsApp', 'LinkedIn', 'Other']],
+      ['Follow-up Status', ['Pending', 'Snoozed', 'Done', 'Dismissed']],
     ].map(([name, items], sort) => ({ name, items, sort }));
     const partners = [
       ['PT-003', 'Toshi Consulting', 'https://toshiconsulting.com'],
@@ -48,13 +50,18 @@ window.createMockBackend = function createMockBackend() {
       ev({ source_key: 'demo5', source: 'invite', title: 'BSI audit planning', starts_at: at(1, 11, 0), ends_at: at(1, 12, 0), meeting_link: 'https://teams.microsoft.com/l/meetup-join/demo2', platform: 'Microsoft Teams', organizer: 'auditor@bsigroup.com', partner_id: 'PT-006', rsvp: 'needs-action' }),
       ev({ source_key: 'demo6', source: 'email-ai', title: 'SoftExpert demo for GRC suite', starts_at: at(3, 14, 0), ends_at: at(3, 15, 0), meeting_link: 'https://meet.google.com/xyz-uvwx-rst', platform: 'Google Meet', organizer: 'india@softexpert.com', partner_id: 'PT-011' }),
     ];
-    const lastRun = { id: 1, started_at: new Date(Date.now() - 9 * 60000).toISOString(), finished_at: new Date(Date.now() - 8 * 60000).toISOString(), status: 'ok', emails_scanned: 42, ai_calls: 6, events_upserted: 6 };
+    const lastRun = { id: 1, job: 'schedule', started_at: new Date(Date.now() - 9 * 60000).toISOString(), finished_at: new Date(Date.now() - 8 * 60000).toISOString(), status: 'ok', emails_scanned: 42, ai_calls: 6, events_upserted: 6 };
+    const lastPartnerRun = { id: 2, job: 'partners', started_at: new Date(Date.now() - 25 * 60000).toISOString(), finished_at: new Date(Date.now() - 24 * 60000).toISOString(), status: 'ok', emails_scanned: 30, ai_calls: 0, events_upserted: 2, stats: { prospects_added: 1, partners_promoted: 0, followups_created: 1, followups_resolved: 0 } };
     const meetings = [{ id: 'PM-001', date: at(-1, 11, 0).slice(0, 10), time: '11:00 AM', partner_id: 'PT-013', meeting_type: 'Introduction', mode: 'Online', owner: 'Prince',
       our_attendees: 'Prince', partner_attendees: 'Sales team, CertPro', agenda: 'CertPro x Kensara: SOC 2 referrals', discussion: '- SOC 2 referrals for BFSI clients\n- CertPro audits, we implement',
       conclusion: 'Start a referral pilot in November.', next_steps: 'Prince sends the pricing sheet.', notes: 'Fathom summary (demo).', source: 'fathom', source_id: 'demo-1', source_url: 'https://fathom.video/share/demo' }];
     const actions = [{ id: 'AI-001', meeting_id: 'PM-001', partner_id: 'PT-013', date_raised: meetings[0].date, item: 'Send pricing sheet', owner: 'Prince', direction: 'We → Partner', status: 'Open' }];
+    const followups = [
+      { id: 'FU-001', partner_id: 'PT-014', title: 'Follow up on NDA with Lumen Analytics (demo prospect)', reason: 'Outbound NDA mail unanswered for 5 days', channel: 'Email', owner: 'Prince', due_date: new Date().toISOString().slice(0, 10), status: 'Pending', source: 'rule', rule_key: 'nda-no-reply:PT-014' },
+      { id: 'FU-002', partner_id: 'PT-003', title: 'Share cloud case studies with Toshi Consulting', reason: 'Planned after intro discussion', channel: 'Email', owner: 'Prince', due_date: at(2, 10, 0).slice(0, 10), status: 'Pending', source: 'manual' },
+    ];
     const fathom_inbox = [{ recording_id: 'demo-1', received_at: at(-1, 11, 40), status: 'logged', meeting_id: 'PM-001', error: null }];
-    return { lists, partners, meetings, actions, opportunities: [], engagements: [], scheduled_events: events, crawl_runs: [lastRun], fathom_inbox, session: { user: { email: 'prince@demo.local' } } };
+    return { lists, partners, meetings, actions, followups, opportunities: [], engagements: [], scheduled_events: events, crawl_runs: [lastRun, lastPartnerRun], fathom_inbox, session: { user: { email: 'prince@demo.local' } } };
   }
 
   let db;
@@ -141,13 +148,16 @@ window.createMockBackend = function createMockBackend() {
     async removePushSubscription(endpoint) { db.push_subscriptions = (db.push_subscriptions || []).filter(s => s.endpoint !== endpoint); persist(); },
     async loadAll() {
       await delay();
-      return clone({ lists: db.lists, partners: db.partners, meetings: db.meetings, actions: db.actions, opportunities: db.opportunities, engagements: db.engagements });
+      return clone({ lists: db.lists, partners: db.partners, meetings: db.meetings, actions: db.actions, followups: db.followups || [], opportunities: db.opportunities, engagements: db.engagements });
     },
     async loadEvents(fromIso, toIso) {
       await delay();
       return clone(db.scheduled_events.filter(e => e.starts_at >= fromIso && e.starts_at < toIso).sort((a, b) => a.starts_at.localeCompare(b.starts_at)));
     },
-    async lastRun() { return clone(db.crawl_runs[db.crawl_runs.length - 1] || null); },
+    async lastRun(job = 'schedule') {
+      const list = db.crawl_runs.filter(r => (r.job || 'schedule') === job);
+      return clone(list[list.length - 1] || null);
+    },
     async insert(table, row) {
       await delay();
       const now = new Date().toISOString();
@@ -178,22 +188,45 @@ window.createMockBackend = function createMockBackend() {
       persist();
     },
     async saveLists(rows) { await delay(); db.lists = clone(rows); persist(); },
-    // Simulates a GitHub Actions run: "running" for a few seconds, then finds one new meeting
-    async triggerSync() {
+    // Simulates a GitHub Actions run: "running" for a few seconds, then updates schedule or partners/prospects
+    async triggerSync(job = 'schedule') {
       await delay();
-      const run = { id: db.crawl_runs.length + 1, started_at: new Date().toISOString(), status: 'running', emails_scanned: 0, ai_calls: 0, events_upserted: 0 };
+      const run = { id: db.crawl_runs.length + 1, job, started_at: new Date().toISOString(), status: 'running', emails_scanned: 0, ai_calls: 0, events_upserted: 0 };
       db.crawl_runs.push(run); persist();
       setTimeout(() => {
-        const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(10, 0, 0, 0);
-        db.scheduled_events.push({ id: crypto.randomUUID(), source_key: `demo-sync-${run.id}`, source: 'email-ai', status: 'confirmed', partner_locked: false,
-          logged_meeting_id: null, title: 'Toshi Consulting – cloud partnership call', starts_at: d.toISOString(), ends_at: new Date(d.getTime() + 30 * 60000).toISOString(),
-          meeting_link: 'https://meet.google.com/tsh-cloud-abc', platform: 'Google Meet', organizer: 'team@toshiconsulting.com', partner_id: 'PT-003' });
-        Object.assign(run, { status: 'ok', finished_at: new Date().toISOString(), emails_scanned: 7, ai_calls: 2, events_upserted: 1 });
         db.activity_log ||= [];
-        db.activity_log.push({ id: (db.activity_log[db.activity_log.length - 1]?.id || 0) + 1, at: new Date().toISOString(), actor_name: 'Mail sync', action: 'synced', entity: 'crawl_runs', record_id: String(run.id), label: 'Mail sync finished', changes: { emails_scanned: 7, events_upserted: 1 } });
+        if (job === 'partners') {
+          let added = 0, promoted = 0, planned = 0;
+          if (!db.partners.some(p => /qualitybridge/i.test(p.website || ''))) {
+            const p = { id: nextId('partners'), kind: 'prospect', company: 'QualityBridge', website: 'https://qualitybridge-demo.in', email_domains: 'qualitybridge-demo.in', contact: 'Arjun Mehta', email: 'arjun@qualitybridge-demo.in', prospect_stage: 'New lead', lead_source: 'Mail sync', source: 'mail-sync' };
+            db.partners.push(p);
+            added++;
+            db.followups ||= [];
+            db.followups.push({ id: nextId('followups'), partner_id: p.id, title: 'Follow up with QualityBridge', reason: 'New prospect discovered from mailbox', channel: 'Email', owner: 'Prince', due_date: new Date().toISOString().slice(0, 10), status: 'Pending', source: 'rule', rule_key: `new-prospect:${p.id}` });
+            planned++;
+          }
+          const lumen = db.partners.find(p => p.id === 'PT-014' && p.kind === 'prospect' && !p.partner_locked);
+          if (lumen) {
+            lumen.kind = 'partner';
+            lumen.agreement_status = 'NDA';
+            lumen.nda_signed_on = new Date().toISOString().slice(0, 10);
+            lumen.partner_since = new Date().toISOString().slice(0, 10);
+            promoted++;
+          }
+          const stats = { prospects_added: added, partners_promoted: promoted, followups_created: planned, followups_resolved: 0 };
+          Object.assign(run, { status: 'ok', finished_at: new Date().toISOString(), emails_scanned: 14, ai_calls: 0, events_upserted: added + promoted + planned, stats });
+          db.activity_log.push({ id: (db.activity_log[db.activity_log.length - 1]?.id || 0) + 1, at: new Date().toISOString(), actor_name: 'Partner & prospect sync', action: 'synced', entity: 'crawl_runs', record_id: String(run.id), label: 'Partner & prospect sync finished', changes: { job: 'partners', emails_scanned: 14, ...stats } });
+        } else {
+          const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(10, 0, 0, 0);
+          db.scheduled_events.push({ id: crypto.randomUUID(), source_key: `demo-sync-${run.id}`, source: 'email-ai', status: 'confirmed', partner_locked: false,
+            logged_meeting_id: null, title: 'Toshi Consulting – cloud partnership call', starts_at: d.toISOString(), ends_at: new Date(d.getTime() + 30 * 60000).toISOString(),
+            meeting_link: 'https://meet.google.com/tsh-cloud-abc', platform: 'Google Meet', organizer: 'team@toshiconsulting.com', partner_id: 'PT-003' });
+          Object.assign(run, { status: 'ok', finished_at: new Date().toISOString(), emails_scanned: 7, ai_calls: 2, events_upserted: 1 });
+          db.activity_log.push({ id: (db.activity_log[db.activity_log.length - 1]?.id || 0) + 1, at: new Date().toISOString(), actor_name: 'Mail sync', action: 'synced', entity: 'crawl_runs', record_id: String(run.id), label: 'Mail sync finished', changes: { job: 'schedule', emails_scanned: 7, events_upserted: 1 } });
+        }
         persist();
-      }, 4000);
-      return { ok: true };
+      }, 2500);
+      return { ok: true, job };
     },
   };
 };

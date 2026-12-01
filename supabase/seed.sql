@@ -12,7 +12,9 @@ insert into public.lists (name, items, sort) values
   ('Engagement Status', array['On Track', 'At Risk', 'Delayed', 'On Hold', 'Completed']::text[], 8),
   ('Partnership Type', array['Technology', 'Implementation', 'Reseller', 'Referral', 'Consulting']::text[], 9),
   ('Agreement', array['None', 'NDA', 'MoU', 'Contract']::text[], 10),
-  ('Prospect Stage', array['New lead', 'In discussion', 'NDA sent', 'NDA under review', 'On hold', 'Not pursuing']::text[], 11)
+  ('Prospect Stage', array['New lead', 'In discussion', 'NDA sent', 'NDA under review', 'On hold', 'Not pursuing']::text[], 11),
+  ('Follow-up Channel', array['Email', 'Call', 'Meeting', 'WhatsApp', 'LinkedIn', 'Other']::text[], 12),
+  ('Follow-up Status', array['Pending', 'Snoozed', 'Done', 'Dismissed']::text[], 13)
 on conflict (name) do update set items = excluded.items, sort = excluded.sort;
 
 -- Current companies: all prospects (no NDA signed yet), confirmed 2026-10-17

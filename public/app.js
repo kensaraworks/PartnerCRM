@@ -57,7 +57,7 @@ function toast(msg, isError = false) {
 
 // ---------- backend (Supabase) ----------
 const CFG = window.CRM_CONFIG || {};
-const TABLES = ['partners', 'meetings', 'actions', 'opportunities', 'engagements'];
+const TABLES = ['partners', 'meetings', 'actions', 'followups', 'opportunities', 'engagements'];
 
 function friendlyError(error) {
   if (error.code === '23503') return new Error('This record is linked to other records (meetings, action items, …). Delete or re-link those first.');
@@ -94,8 +94,11 @@ function createSupabaseBackend({ supabaseUrl, supabaseAnonKey }) {
     async loadEvents(fromIso, toIso) {
       return must(await sb.from('scheduled_events').select('*').gte('starts_at', fromIso).lt('starts_at', toIso).order('starts_at'));
     },
-    async lastRun() {
-      return must(await sb.from('crawl_runs').select('*').order('started_at', { ascending: false }).limit(1))[0] || null;
+    async lastRun(job = 'schedule') {
+      const res = await sb.from('crawl_runs').select('*').eq('job', job).order('started_at', { ascending: false }).limit(1);
+      if (!res.error) return res.data?.[0] || null;
+      if (job === 'schedule') return must(await sb.from('crawl_runs').select('*').order('started_at', { ascending: false }).limit(1))[0] || null;
+      return null;
     },
     async insert(table, row) { return must(await sb.from(table).insert(row).select().single()); },
     async update(table, id, patch) { return must(await sb.from(table).update(patch).eq('id', id).select().single()); },
@@ -122,9 +125,13 @@ function createSupabaseBackend({ supabaseUrl, supabaseAnonKey }) {
     },
     async removePushSubscription(endpoint) { must(await sb.from('push_subscriptions').delete().eq('endpoint', endpoint)); },
     async fathomInbox() { return must(await sb.from('fathom_inbox').select('recording_id, received_at, status, meeting_id, error').order('received_at', { ascending: false }).limit(8)); },
-    async triggerSync() {
+    async triggerSync(job = 'schedule') {
       const token = (await sb.auth.getSession()).data.session?.access_token;
-      const res = await fetch('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch('/api/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job }),
+      });
       const body = await res.json().catch(() => ({}));
       if (res.status === 404) throw new Error('Sync now runs on the deployed site (Vercel function /api/sync).');
       if (!res.ok) throw new Error(body.error || `Sync failed (${res.status})`);
@@ -136,7 +143,7 @@ function createSupabaseBackend({ supabaseUrl, supabaseAnonKey }) {
 const backend = CFG.mock ? window.createMockBackend() : (CFG.supabaseUrl && CFG.supabaseAnonKey ? createSupabaseBackend(CFG) : null);
 
 // ---------- state ----------
-let DB = { lists: {}, partners: [], meetings: [], actions: [], opportunities: [], engagements: [], events: [], lastRun: null };
+let DB = { lists: {}, partners: [], meetings: [], actions: [], followups: [], opportunities: [], engagements: [], events: [], lastRun: null, lastPartnerRun: null };
 let eventsRange = { from: null, to: null };
 
 const partnerName = id => DB.partners.find(p => p.id === id)?.company || id || '';
@@ -155,6 +162,9 @@ const byId = (ent, id) => rowsOf(ent).find(r => r.id === id);
 const hasAgreement = v => !!v && v !== 'None';
 const isOverdue = a => a.status !== 'Done' && a.due_date && a.due_date < todayStr();
 const isOpenAction = a => a.status === 'Open' || a.status === 'In Progress';
+const isOpenFollowup = f => f.status === 'Pending' || f.status === 'Snoozed';
+const isOverdueFollowup = f => isOpenFollowup(f) && f.due_date && f.due_date < todayStr();
+const isDueFollowup = f => isOpenFollowup(f) && f.due_date && f.due_date <= todayStr();
 const isActiveOpp = o => o.stage !== 'Converted' && o.stage !== 'Dropped';
 const isActiveEng = e => e.status !== 'Completed';
 const evDate = ev => localDateStr(new Date(ev.starts_at));
@@ -163,6 +173,7 @@ const todaysOrgEvents = () => DB.events.filter(ev => isOrgEvent(ev) && ev.status
 
 const TONES = {
   Open: 'blue', 'In Progress': 'amber', Done: 'green', 'On Hold': 'gray',
+  Pending: 'blue', Snoozed: 'amber', Dismissed: 'gray', Auto: 'purple', Manual: 'gray',
   Identified: 'gray', Exploring: 'blue', Proposal: 'purple', Negotiation: 'amber', Converted: 'green', Dropped: 'gray',
   'On Track': 'green', 'At Risk': 'red', Delayed: 'amber', Completed: 'blue',
   None: 'gray', NDA: 'blue', MoU: 'purple', Contract: 'green', OVERDUE: 'red', Fathom: 'purple',
@@ -173,6 +184,14 @@ const badge = (v, tone) => (v ? `<span class="badge ${tone || TONES[v] || ''}">$
 const ID_FIELD = { k: 'id', l: 'ID' };
 const SOURCE_FIELD = { k: '_source', l: 'Source', t: 'computed', get: r => (r.source === 'fathom' ? 'Fathom' : '') };
 const OVERDUE_FIELD = { k: '_overdue', l: 'Overdue', t: 'computed', get: r => (isOverdue(r) ? 'OVERDUE' : '') };
+const FOLLOWUP_SOURCE_FIELD = { k: '_followup_source', l: 'Planned by', t: 'computed', get: r => (r.source === 'rule' ? 'Auto' : 'Manual') };
+const FOLLOWUP_OVERDUE_FIELD = { k: '_fu_overdue', l: 'Overdue', t: 'computed', get: r => (isOverdueFollowup(r) ? 'OVERDUE' : '') };
+const FOLLOWUP_ACTIONS_FIELD = { k: '_fu_actions', l: 'Quick actions', t: 'html', get: r => (isOpenFollowup(r)
+  ? `<span class="fu-row-actions">
+      <button type="button" class="btn small" data-fu-done="${esc(r.id)}">Done</button>
+      <button type="button" class="btn small" data-fu-snooze="${esc(r.id)}" data-days="3">+3d</button>
+      <button type="button" class="btn small" data-fu-dismiss="${esc(r.id)}">Dismiss</button>
+    </span>` : '') };
 
 const SCHEMA = {
   partners: {
@@ -233,7 +252,36 @@ const SCHEMA = {
     quick: [
       { l: 'Active', fn: r => r.prospect_stage !== 'Not pursuing' },
       { l: 'NDA in progress', fn: r => /^NDA/.test(r.prospect_stage || '') },
+      { l: 'Mail synced', fn: r => r.lead_source === 'Mail sync' },
       { l: 'Not pursuing', fn: r => r.prospect_stage === 'Not pursuing' },
+      { l: 'All', fn: () => true },
+    ],
+  },
+  followups: {
+    label: 'Follow-ups', singular: 'Follow-up',
+    title: r => r.title || r.id,
+    fields: [
+      { k: 'title', l: 'Follow-up', req: true, placeholder: 'e.g. Follow up on signed NDA' },
+      { k: 'partner_id', l: 'Partner / Prospect', t: 'partner', req: true },
+      { k: 'meeting_id', l: 'Meeting', t: 'meeting' },
+      { k: 'channel', l: 'Channel', t: 'select', list: 'Follow-up Channel' },
+      { k: 'owner', l: 'Owner' },
+      { k: 'due_date', l: 'Due Date', t: 'date' },
+      { k: 'status', l: 'Status', t: 'select', list: 'Follow-up Status', req: true },
+      { k: 'reason', l: 'Notes / Rule Reason', t: 'textarea' },
+      { k: 'completed_on', l: 'Completed On', t: 'date' },
+    ],
+    columns: ['id', 'title', 'partner_id', 'channel', 'owner', 'due_date', 'status', '_followup_source', '_fu_overdue', '_fu_actions'],
+    defaults: () => ({ status: 'Pending', channel: 'Email', due_date: todayStr(3), source: 'manual' }),
+    sort: { k: 'due_date', dir: 1 },
+    rowClass: r => (isOverdueFollowup(r) ? 'overdue' : ''),
+    quick: [
+      { l: 'Open / Due', fn: isOpenFollowup },
+      { l: 'Overdue', fn: isOverdueFollowup },
+      { l: 'Due this week', fn: r => isOpenFollowup(r) && r.due_date && r.due_date <= todayStr(7) },
+      { l: 'Auto-planned', fn: r => r.source === 'rule' },
+      { l: 'Manual', fn: r => r.source !== 'rule' },
+      { l: 'Done / Dismissed', fn: r => r.status === 'Done' || r.status === 'Dismissed' },
       { l: 'All', fn: () => true },
     ],
   },
@@ -359,9 +407,12 @@ function fieldDef(ent, k) {
   if (k === 'id') return ID_FIELD;
   if (k === '_overdue') return OVERDUE_FIELD;
   if (k === '_source') return SOURCE_FIELD;
+  if (k === '_followup_source') return FOLLOWUP_SOURCE_FIELD;
+  if (k === '_fu_overdue') return FOLLOWUP_OVERDUE_FIELD;
+  if (k === '_fu_actions') return FOLLOWUP_ACTIONS_FIELD;
   return SCHEMA[ent].fields.find(f => f.k === k);
 }
-const rawValue = (f, r) => (f.t === 'computed' ? f.get(r) : r[f.k]);
+const rawValue = (f, r) => (f.t === 'computed' || f.t === 'html' ? f.get(r) : r[f.k]);
 
 function sortValue(f, r) {
   const v = rawValue(f, r);
@@ -390,6 +441,7 @@ function cellHtml(f, r) {
     case 'email': return v ? `<a href="mailto:${esc(v)}">${esc(v)}</a>` : '';
     case 'tel': return v ? `<a href="tel:${esc(v)}">${esc(v)}</a>` : '';
     case 'select': case 'computed': return badge(v);
+    case 'html': return v || '';
     default: return esc(displayText(f, r));
   }
 }
@@ -397,6 +449,7 @@ function cellHtml(f, r) {
 function cellClass(f) {
   if (f.k === 'id') return 'id';
   if (f.t === 'money' || f.t === 'number') return 'num';
+  if (f.t === 'html') return 'nowrap';
   if (f.t === 'textarea' || f.t === undefined || f.t === 'url') return 'wrap';
   return 'nowrap';
 }
@@ -492,58 +545,86 @@ function eventItemHtml(ev, { compact = false } = {}) {
   </li>`;
 }
 
-// "Sync now": start the crawler, then watch crawl_runs until that run finishes
-const SYNC = { requestedAt: null, timer: null };
+// "Sync now": start a crawler workflow (schedule or partners), then watch crawl_runs until that run finishes
+const SYNC = {
+  schedule: { requestedAt: null, timer: null },
+  partners: { requestedAt: null, timer: null },
+};
 const SYNC_POLL_MS = 10000, SYNC_TIMEOUT_MS = 8 * 60 * 1000;
+const runForJob = job => (job === 'partners' ? DB.lastPartnerRun : DB.lastRun);
+const setRunForJob = (job, run) => { if (job === 'partners') DB.lastPartnerRun = run; else DB.lastRun = run; };
 // A run killed by GitHub's timeout can stay "running" in crawl_runs; ignore it after 15 min
-const syncRunning = () => !!SYNC.requestedAt
-  || (DB.lastRun?.status === 'running' && Date.now() - new Date(DB.lastRun.started_at) < 15 * 60000);
+const syncRunning = (job = 'schedule') => !!SYNC[job].requestedAt
+  || (runForJob(job)?.status === 'running' && Date.now() - new Date(runForJob(job).started_at) < 15 * 60000);
 
-async function startSync() {
-  if (syncRunning() || !ME.can_sync) return;
-  SYNC.requestedAt = Date.now();
+async function startSync(job = 'schedule') {
+  if (syncRunning(job) || !ME.can_sync) return;
+  const st = SYNC[job];
+  st.requestedAt = Date.now();
   route();
   try {
-    await backend.triggerSync();
-    toast('Mail sync started. New meetings appear in 1–2 minutes.');
-    SYNC.timer = setInterval(pollSync, SYNC_POLL_MS);
+    await backend.triggerSync(job);
+    toast(job === 'partners'
+      ? 'Partner & prospect sync started. Updates appear in 1–2 minutes.'
+      : 'Mail sync started. New meetings appear in 1–2 minutes.');
+    st.timer = setInterval(() => pollSync(job), SYNC_POLL_MS);
   } catch (err) {
-    SYNC.requestedAt = null;
+    st.requestedAt = null;
     toast(err.message, true);
     route();
   }
 }
 
-async function pollSync() {
+async function refreshAllData() {
+  const data = await backend.loadAll();
+  DB = { ...DB, ...data, lists: Object.fromEntries(data.lists.map(l => [l.name, l.items])) };
+}
+
+async function pollSync(job = 'schedule') {
+  const st = SYNC[job];
+  const noteId = job === 'partners' ? '#sync-partners-note' : '#sync-note';
   let run = null;
-  try { run = await backend.lastRun(); } catch { /* try again next tick */ }
-  if (run) DB.lastRun = run;
+  try { run = await backend.lastRun(job); } catch { /* try again next tick */ }
+  if (run) setRunForJob(job, run);
   // GitHub needs ~30 s to start the job; allow a minute of clock difference
-  const ours = run && new Date(run.started_at).getTime() >= SYNC.requestedAt - 60000;
+  const ours = run && new Date(run.started_at).getTime() >= st.requestedAt - 60000;
   const finished = ours && run.status !== 'running';
-  const timedOut = Date.now() - SYNC.requestedAt > SYNC_TIMEOUT_MS;
+  const timedOut = Date.now() - st.requestedAt > SYNC_TIMEOUT_MS;
   if (!finished && !timedOut) {
-    if ($('#sync-note')) $('#sync-note').outerHTML = syncNoteHtml();
+    if ($(noteId)) $(noteId).outerHTML = syncNoteHtml(job);
     return;
   }
-  clearInterval(SYNC.timer);
-  SYNC.requestedAt = null;
+  clearInterval(st.timer);
+  st.timer = null;
+  st.requestedAt = null;
   if (finished) {
-    await loadEvents(eventsRange.from || todayStr(-7), eventsRange.to || todayStr(60));
-    toast(run.status === 'error' ? `Mail sync failed: ${run.error || 'see GitHub Actions log'}`
-      : `Mail sync done: ${run.emails_scanned} new email${run.emails_scanned === 1 ? '' : 's'} checked, ${run.events_upserted} meeting${run.events_upserted === 1 ? '' : 's'} updated.`, run.status === 'error');
+    if (job === 'partners') {
+      await refreshAllData();
+      const s = run.stats || {};
+      const label = run.status === 'error'
+        ? `Partner sync failed: ${run.error || 'see GitHub Actions log'}`
+        : `Partner sync done: ${run.emails_scanned} emails checked, ${s.prospects_added ?? 0} new prospects, ${s.partners_promoted ?? 0} promoted, ${s.followups_created ?? 0} follow-ups planned.`;
+      toast(label, run.status === 'error');
+    } else {
+      await loadEvents(eventsRange.from || todayStr(-7), eventsRange.to || todayStr(60));
+      toast(run.status === 'error' ? `Mail sync failed: ${run.error || 'see GitHub Actions log'}`
+        : `Mail sync done: ${run.emails_scanned} new email${run.emails_scanned === 1 ? '' : 's'} checked, ${run.events_upserted} meeting${run.events_upserted === 1 ? '' : 's'} updated.`, run.status === 'error');
+    }
   } else {
     toast('Sync is taking longer than usual. Check the GitHub Actions log.', true);
   }
   route();
 }
 
-function syncNoteHtml() {
-  const r = DB.lastRun;
-  if (syncRunning()) return `<span class="sync-note" id="sync-note">Syncing mail…${SYNC.requestedAt ? ` (started ${esc(fmtAgo(new Date(SYNC.requestedAt).toISOString()))})` : ''}</span>`;
-  if (!r) return '<span class="sync-note" id="sync-note">Mail not synced yet. Press Sync now.</span>';
-  if (r.status === 'error') return `<span class="sync-note warn" id="sync-note" title="${esc(r.error)}">Last mail sync failed ${esc(fmtAgo(r.started_at))}.</span>`;
-  return `<span class="sync-note" id="sync-note">Mail last synced ${esc(fmtAgo(r.finished_at || r.started_at))}</span>`;
+function syncNoteHtml(job = 'schedule') {
+  const r = runForJob(job);
+  const st = SYNC[job];
+  const id = job === 'partners' ? 'sync-partners-note' : 'sync-note';
+  const noun = job === 'partners' ? 'Partners & prospects' : 'Mail';
+  if (syncRunning(job)) return `<span class="sync-note" id="${id}">Syncing ${job === 'partners' ? 'partners & prospects' : 'mail'}…${st.requestedAt ? ` (started ${esc(fmtAgo(new Date(st.requestedAt).toISOString()))})` : ''}</span>`;
+  if (!r) return `<span class="sync-note" id="${id}">${noun} not synced yet.${ME.can_sync ? ' Press Sync.' : ''}</span>`;
+  if (r.status === 'error') return `<span class="sync-note warn" id="${id}" title="${esc(r.error)}">Last ${noun.toLowerCase()} sync failed ${esc(fmtAgo(r.started_at))}.</span>`;
+  return `<span class="sync-note" id="${id}">${noun} last synced ${esc(fmtAgo(r.finished_at || r.started_at))}</span>`;
 }
 
 const REMINDER_NUDGE_KEY = 'crm-reminder-nudge-dismissed';
@@ -559,8 +640,10 @@ async function reminderNudge() {
 
 function renderDashboard() {
   setTitle('Dashboard');
-  const acts = DB.actions, opps = DB.opportunities, engs = DB.engagements;
+  const acts = DB.actions, fus = DB.followups, opps = DB.opportunities, engs = DB.engagements;
   const overdue = acts.filter(isOverdue);
+  const dueFollowups = fus.filter(isDueFollowup);
+  const overdueFollowups = fus.filter(isOverdueFollowup);
   const activeOpps = opps.filter(isActiveOpp);
   const pipeline = activeOpps.reduce((s, o) => s + (+o.value || 0), 0);
   const risky = engs.filter(e => e.status === 'At Risk' || e.status === 'Delayed');
@@ -572,6 +655,10 @@ function renderDashboard() {
 
   const attention = acts
     .filter(a => a.status !== 'Done' && a.due_date && a.due_date <= todayStr(7))
+    .sort((a, b) => a.due_date.localeCompare(b.due_date));
+
+  const followupAttention = fus
+    .filter(f => isOpenFollowup(f) && f.due_date && f.due_date <= todayStr(7))
     .sort((a, b) => a.due_date.localeCompare(b.due_date));
 
   const bars = (listName, rows, key, valueKey) => {
@@ -592,6 +679,7 @@ function renderDashboard() {
     <div id="reminder-nudge"></div>
     <div class="kpis">
       ${kpi('Meetings today', today.length, `#/schedule?d=${todayStr()}`)}
+      ${kpi('Follow-ups due', dueFollowups.length, '#/followups?q=2', overdueFollowups.length > 0)}
       ${kpi('Open action items', acts.filter(isOpenAction).length, '#/actions?q=0')}
       ${kpi('Overdue actions', overdue.length, '#/actions?q=1', overdue.length > 0)}
       ${kpi('Active opportunities', activeOpps.length, '#/opportunities?q=0')}
@@ -608,6 +696,10 @@ function renderDashboard() {
           <div class="card-head"><h3>Today’s meetings <span class="sub">${esc(fmtLongDate(todayStr()))}</span></h3><a href="#/schedule?d=${todayStr()}">Full schedule</a></div>
           ${today.length ? `<ul class="agenda mini-agenda">${today.sort((a, b) => a.starts_at.localeCompare(b.starts_at)).map(ev => eventItemHtml(ev, { compact: true })).join('')}</ul>`
             : '<div class="empty">No partner or prospect meetings today.</div>'}
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Follow-ups due <span class="sub">overdue or due within 7 days</span></h3><a href="#/followups">View all</a></div>
+          ${tableHtml('followups', followupAttention, { columns: ['id', 'title', 'partner_id', 'due_date', 'status', '_followup_source'], empty: 'No follow-ups due this week.' })}
         </div>
         <div class="card">
           <div class="card-head"><h3>Action items needing attention <span class="sub">overdue or due within 7 days</span></h3><a href="#/actions?q=0">View all</a></div>
@@ -679,8 +771,8 @@ async function renderSchedule(params) {
         <input type="date" id="sched-date" value="${day}">
       </div>
       <span class="spacer"></span>
-      ${syncNoteHtml()}
-      ${ME.can_sync ? `<button class="btn small" id="sync-btn" ${syncRunning() ? 'disabled' : ''} title="Read new emails from the mailbox and update the schedule">${syncRunning() ? 'Syncing…' : 'Sync now'}</button>` : ''}
+      ${syncNoteHtml('schedule')}
+      ${ME.can_sync ? `<button class="btn small" id="sync-btn" ${syncRunning('schedule') ? 'disabled' : ''} title="Read new emails from the mailbox and update the schedule">${syncRunning('schedule') ? 'Syncing…' : 'Sync now'}</button>` : ''}
     </div>
     <div class="toolbar">
       <div class="seg">${Object.keys(modeLabel).map(m =>
@@ -698,7 +790,7 @@ async function renderSchedule(params) {
       </div>
     </div>`;
 
-  if ($('#sync-btn')) $('#sync-btn').onclick = startSync;
+  if ($('#sync-btn')) $('#sync-btn').onclick = () => startSync('schedule');
 
   // Opened from a "Log your meeting" reminder: #/schedule?log=<event id>
   const logId = params.get('log');
@@ -725,7 +817,8 @@ async function loadEvents(from, to) {
   const fromIso = parseLocalDate(from).toISOString(), toIso = parseLocalDate(to).toISOString();
   try {
     DB.events = await backend.loadEvents(fromIso, toIso);
-    DB.lastRun = await backend.lastRun();
+    DB.lastRun = await backend.lastRun('schedule');
+    DB.lastPartnerRun = await backend.lastRun('partners').catch(() => null);
     eventsRange = { from, to };
   } catch (err) { toast(err.message, true); }
 }
@@ -1064,6 +1157,10 @@ function renderList(ent, params) {
   const partnerOpts = cfg.fixed ? '' : `
     <select id="f-partner"><option value="">All partners &amp; prospects</option>${orgOptions(st.partner)}</select>`;
 
+  const syncControls = (ent === 'partners' || ent === 'prospects')
+    ? `${syncNoteHtml('partners')}${ME.can_sync ? `<button class="btn" id="sync-partners-btn" ${syncRunning('partners') ? 'disabled' : ''} title="Scan mailbox for prospects, signed NDAs and follow-ups">${syncRunning('partners') ? 'Syncing…' : 'Sync'}</button>` : ''}`
+    : '';
+
   view().innerHTML = `
     <div class="toolbar">
       <input type="search" id="f-search" placeholder="Search ${cfg.label.toLowerCase()}…" value="${esc(st.q)}">
@@ -1071,6 +1168,7 @@ function renderList(ent, params) {
       ${cfg.quick ? `<div class="seg">${cfg.quick.map((q, i) =>
         `<button data-i="${i}">${esc(q.l)}<span class="n">${rowsOf(ent).filter(q.fn).length}</span></button>`).join('')}</div>` : ''}
       <span class="spacer"></span>
+      ${syncControls}
       <button class="btn" id="export-btn">Export CSV</button>
       <button class="btn primary" id="new-btn">New ${cfg.singular.toLowerCase()}</button>
     </div>
@@ -1078,6 +1176,7 @@ function renderList(ent, params) {
 
   $('#f-search').oninput = e => { st.q = e.target.value; draw(); };
   if ($('#f-partner')) $('#f-partner').onchange = e => { st.partner = e.target.value; draw(); };
+  if ($('#sync-partners-btn')) $('#sync-partners-btn').onclick = () => startSync('partners');
   $$('.seg button', view()).forEach(c => c.onclick = () => { st.quick = +c.dataset.i; draw(); });
   $('#new-btn').onclick = () => openForm(ent, null, st.partner ? { partner_id: st.partner } : {});
   $('#export-btn').onclick = () => exportCsv(ent);
@@ -1133,6 +1232,8 @@ function renderDetail(ent, id) {
           : '<div class="empty">No upcoming meetings found in mail.</div>'}
       </div>
       ${relatedCard('meetings', of('meetings'), ['id', 'date', 'meeting_type', 'mode', 'agenda', 'next_meeting_date'], p)}
+      ${relatedCard('followups', of('followups'), ['id', 'title', 'channel', 'owner', 'due_date', 'status', '_followup_source', '_fu_actions'], p,
+        ` · ${of('followups').filter(isOpenFollowup).length} open`)}
       ${relatedCard('actions', of('actions'), ['id', 'item', 'direction', 'owner', 'due_date', 'status', '_overdue'], p,
         ` · ${of('actions').filter(isOpenAction).length} open`)}
       ${relatedCard('opportunities', of('opportunities'), ['id', 'description', 'solution_area', 'value', 'stage', 'target_date'], p,
@@ -1153,6 +1254,8 @@ function renderDetail(ent, id) {
         <div class="meta">
           ${statusField ? badge(r[statusField.k]) : ''}
           ${ent === 'actions' && isOverdue(r) ? badge('OVERDUE') : ''}
+          ${ent === 'followups' && isOverdueFollowup(r) ? badge('OVERDUE') : ''}
+          ${ent === 'followups' ? badge(r.source === 'rule' ? 'Auto' : 'Manual') : ''}
           ${ent === 'prospects' ? badge('Prospect', 'purple') : ''}
           ${ent === 'meetings' && r.source === 'fathom' ? `${badge('Auto-logged by Fathom', 'purple')}${r.source_url ? ` <a href="${esc(webUrl(r.source_url))}" target="_blank" rel="noopener">Open recording</a>` : ''}` : ''}
           ${r.partner_id ? `<a href="${orgHref(r.partner_id)}">${esc(partnerName(r.partner_id))}</a>${prospectTag(r.partner_id)}` : ''}
@@ -1161,6 +1264,8 @@ function renderDetail(ent, id) {
       </div>
       <div class="detail-actions">
         ${ent === 'actions' && r.status !== 'Done' ? '<button class="btn" id="done-btn">Mark done</button>' : ''}
+        ${ent === 'followups' && isOpenFollowup(r) ? '<button class="btn primary" id="fu-done-btn">Mark done</button><button class="btn" id="fu-snooze3-btn">Snooze +3d</button><button class="btn" id="fu-snooze7-btn">Snooze +7d</button><button class="btn" id="fu-dismiss-btn">Dismiss</button>' : ''}
+        ${tableOf(ent) === 'partners' ? '<button class="btn" id="plan-fu-btn">+ Follow-up</button>' : ''}
         ${ent === 'prospects' ? '<button class="btn primary" id="convert-btn">NDA signed: make partner</button>' : ''}
         ${ent === 'partners' ? '<button class="btn" id="demote-btn">Move to prospects</button>' : ''}
         <button class="btn" id="edit-btn">Edit</button>
@@ -1176,22 +1281,28 @@ function renderDetail(ent, id) {
 
   $('#edit-btn').onclick = () => openForm(ent, r);
   $('#del-btn').onclick = () => removeRecord(ent, r);
+  if ($('#plan-fu-btn')) $('#plan-fu-btn').onclick = () => openForm('followups', null, { partner_id: r.id, title: `Follow up with ${r.company}`, owner: r.owner || ME.full_name || '' });
   if ($('#convert-btn')) $('#convert-btn').onclick = () => openForm('partners', r, {
     agreement_status: hasAgreement(r.agreement_status) ? r.agreement_status : 'NDA',
     nda_signed_on: r.nda_signed_on || todayStr(),
     partner_since: r.partner_since || todayStr(),
-  }, null, `Make ${r.company} a partner`);
+  }, saved => { if (saved.partner_locked) saveRecord('partners', saved.id, { partner_locked: false }); }, `Make ${r.company} a partner`);
   if ($('#demote-btn')) $('#demote-btn').onclick = async () => {
     if (!confirm(`Move ${r.company} back to Prospects? Its meetings, actions and history stay linked.`)) return;
-    await saveRecord('prospects', r.id, { prospect_stage: r.prospect_stage || 'In discussion' });
+    await saveRecord('prospects', r.id, { prospect_stage: r.prospect_stage || 'In discussion', partner_locked: true });
   };
   if ($('#done-btn')) $('#done-btn').onclick = () => saveRecord('actions', r.id, { status: 'Done', completed_on: r.completed_on || todayStr() });
+  if ($('#fu-done-btn')) $('#fu-done-btn').onclick = () => saveRecord('followups', r.id, { status: 'Done', completed_on: r.completed_on || todayStr() });
+  if ($('#fu-snooze3-btn')) $('#fu-snooze3-btn').onclick = () => snoozeFollowup(r.id, 3);
+  if ($('#fu-snooze7-btn')) $('#fu-snooze7-btn').onclick = () => snoozeFollowup(r.id, 7);
+  if ($('#fu-dismiss-btn')) $('#fu-dismiss-btn').onclick = () => saveRecord('followups', r.id, { status: 'Dismissed' });
 }
 
 // ---------- activity trail ----------
 const ACT_TYPES = [
   ['', 'Everything', null],
   ['org', 'Partners & prospects', ['partners', 'prospects']],
+  ['followups', 'Follow-ups', ['followups']],
   ['meetings', 'Meetings', ['meetings']],
   ['actions', 'Action items', ['actions']],
   ['opportunities', 'Opportunities', ['opportunities']],
@@ -1236,9 +1347,16 @@ function activityItemHtml(a, { showRecord = true } = {}) {
   const ch = a.changes || {};
   let what;
   if (a.entity === 'crawl_runs') {
-    what = a.label === 'Mail sync failed'
-      ? `<span class="act-verb">mail sync failed</span>${ch.error ? `: ${esc(String(ch.error).slice(0, 120))}` : ''}`
-      : `<span class="act-verb">finished a mail sync</span>: ${esc(ch.emails_scanned ?? 0)} emails checked, ${esc(ch.events_upserted ?? 0)} meetings saved`;
+    const isPartnerSync = ch.job === 'partners' || /Partner/i.test(a.label || '');
+    if (isPartnerSync) {
+      what = /failed/i.test(a.label || '')
+        ? `<span class="act-verb">partner &amp; prospect sync failed</span>${ch.error ? `: ${esc(String(ch.error).slice(0, 120))}` : ''}`
+        : `<span class="act-verb">finished partner &amp; prospect sync</span>: ${esc(ch.emails_scanned ?? 0)} emails checked, ${esc(ch.prospects_added ?? 0)} prospects added, ${esc(ch.partners_promoted ?? 0)} promoted, ${esc(ch.followups_created ?? 0)} follow-ups planned`;
+    } else {
+      what = a.label === 'Mail sync failed'
+        ? `<span class="act-verb">mail sync failed</span>${ch.error ? `: ${esc(String(ch.error).slice(0, 120))}` : ''}`
+        : `<span class="act-verb">finished a mail sync</span>: ${esc(ch.emails_scanned ?? 0)} emails checked, ${esc(ch.events_upserted ?? 0)} meetings saved`;
+    }
     return `<div class="act-line">${who} ${what}</div>`;
   }
   if (a.entity === 'scheduled_events' && a.action === 'updated') {
@@ -1792,7 +1910,8 @@ $('#modal-form').addEventListener('submit', async e => {
   const problem = cfg.validate?.(data);
   if (problem) { toast(problem, true); return; }
   if (ent === 'opportunities') data.last_updated = todayStr();
-  if (ent === 'actions' && data.status === 'Done' && !data.completed_on) data.completed_on = todayStr();
+  if ((ent === 'actions' || ent === 'followups') && data.status === 'Done' && !data.completed_on) data.completed_on = todayStr();
+  if (ent === 'followups' && !id) data.source = 'manual';
   const review = ent === 'meetings' && $('#notes-review .review') ? collectReview() : null;
   $('#modal-save').disabled = true;
   const saved = await saveRecord(ent, id, data);
@@ -1844,9 +1963,16 @@ function download(filename, content, type) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function snoozeFollowup(id, days = 3) {
+  const f = DB.followups.find(x => x.id === id);
+  const base = f?.due_date && f.due_date > todayStr() ? f.due_date : todayStr();
+  return saveRecord('followups', id, { status: 'Snoozed', due_date: addDays(base, days) });
+}
+
 function exportCsv(ent) {
   const cfg = SCHEMA[ent];
-  const cols = [ID_FIELD, ...cfg.fields, ...(ent === 'actions' ? [OVERDUE_FIELD] : [])];
+  const extra = ent === 'actions' ? [OVERDUE_FIELD] : ent === 'followups' ? [FOLLOWUP_SOURCE_FIELD, FOLLOWUP_OVERDUE_FIELD] : [];
+  const cols = [ID_FIELD, ...cfg.fields, ...extra];
   const q = v => {
     const s = String(v ?? '');
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -1867,6 +1993,11 @@ async function route() {
   const overdue = DB.actions.filter(isOverdue).length;
   $('#nav-overdue').hidden = !overdue;
   $('#nav-overdue').textContent = overdue;
+  const dueFu = DB.followups.filter(isDueFollowup).length;
+  if ($('#nav-followups')) {
+    $('#nav-followups').hidden = !dueFu;
+    $('#nav-followups').textContent = dueFu;
+  }
   const today = todaysOrgEvents().length;
   $('#nav-today').hidden = !today;
   $('#nav-today').textContent = today;
@@ -1896,6 +2027,12 @@ document.addEventListener('click', e => {
     if (newProspect) addProspectFromEvent(DB.events.find(ev => ev.id === newProspect.dataset.prospectEvent));
     const restore = t.closest('[data-restore-event]');
     if (restore) updateEvent(restore.dataset.restoreEvent, { status: 'confirmed' });
+    const fuDone = t.closest('[data-fu-done]');
+    if (fuDone) saveRecord('followups', fuDone.dataset.fuDone, { status: 'Done', completed_on: todayStr() });
+    const fuSnooze = t.closest('[data-fu-snooze]');
+    if (fuSnooze) snoozeFollowup(fuSnooze.dataset.fuSnooze, Number(fuSnooze.dataset.days) || 3);
+    const fuDismiss = t.closest('[data-fu-dismiss]');
+    if (fuDismiss) saveRecord('followups', fuDismiss.dataset.fuDismiss, { status: 'Dismissed' });
     return;
   }
   const row = t.closest('tr[data-href]');
